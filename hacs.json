@@ -1,8 +1,6 @@
 {
   "name": "Prusa Connect",
-  "domains": ["sensor", "camera"],
-  "iot_class": "cloud_polling",
-  "homeassistant": "2024.1.0",
+  "homeassistant": "2025.1.0",
   "render_readme": true,
   "content_in_root": false
 }

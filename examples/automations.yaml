@@ -1,0 +1,68 @@
+# Example automations. Replace "workshop_mk4" with your printer's entity prefix
+# and notify.mobile_app_my_phone with your notifier.
+
+- alias: "Printer: print finished"
+  triggers:
+    - trigger: state
+      entity_id: sensor.workshop_mk4_status
+      from: printing
+      to: finished
+  actions:
+    - action: notify.mobile_app_my_phone
+      data:
+        title: Print finished
+        message: "{{ state_attr('sensor.workshop_mk4_last_job', 'name') or 'Your print' }} is done."
+        data:
+          image: /api/camera_proxy/camera.workshop_mk4_buddy3d_cam
+
+- alias: "Printer: needs attention"
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.workshop_mk4_attention_required
+      to: "on"
+  actions:
+    - action: notify.mobile_app_my_phone
+      data:
+        title: Printer needs attention
+        message: "{{ states('sensor.workshop_mk4_printer_message') }}"
+
+- alias: "Printer: start the next queued job in the morning"
+  triggers:
+    - trigger: time
+      at: "07:30:00"
+  conditions:
+    - condition: state
+      entity_id: sensor.workshop_mk4_status
+      state: [idle, finished, stopped]
+    - condition: numeric_state
+      entity_id: sensor.workshop_mk4_queue
+      above: 0
+  actions:
+    # Marks the printer ready: Prusa Connect then starts the first queued job.
+    - action: button.press
+      target:
+        entity_id: button.workshop_mk4_set_printer_ready
+
+- alias: "Printer: new firmware available"
+  triggers:
+    - trigger: state
+      entity_id: update.workshop_mk4_firmware
+      to: "on"
+  actions:
+    - action: notify.mobile_app_my_phone
+      data:
+        title: Printer firmware update
+        message: >-
+          Firmware {{ state_attr('update.workshop_mk4_firmware', 'latest_version') }} is available
+          (installed: {{ state_attr('update.workshop_mk4_firmware', 'installed_version') }}).
+
+- alias: "Printer camera: night vision when the workshop light goes off"
+  triggers:
+    - trigger: state
+      entity_id: light.workshop
+  actions:
+    - action: select.select_option
+      target:
+        entity_id: select.buddy3d_cam_day_night_mode
+      data:
+        option: "{{ 'day' if trigger.to_state.state == 'on' else 'night' }}"

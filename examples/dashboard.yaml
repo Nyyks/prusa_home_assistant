@@ -1,0 +1,81 @@
+# Prusa printer dashboard
+#
+# 1. Settings → Dashboards → "Add dashboard" → "New dashboard from scratch".
+# 2. Open it, ⋮ → "Edit dashboard" → ⋮ → "Raw configuration editor".
+# 3. Paste this file, then:
+#    - replace DEVICE_ID with your printer's device id (easiest: add the
+#      "Prusa Connect printer" card in the UI editor and pick the printer there,
+#      then copy the device_id from its YAML),
+#    - replace "workshop_mk4" with your printer's entity prefix
+#      (Settings → Devices → your printer: e.g. sensor.workshop_mk4_status).
+#
+# The card works without the rest; the other cards are optional extras.
+
+title: 3D printer
+views:
+  - title: Printer
+    path: printer
+    icon: mdi:printer-3d
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:prusa-connect-card
+            device_id: DEVICE_ID
+            grid_options:
+              columns: full
+            # camera: camera.workshop_mk4_buddy3d_cam   # pick a specific camera
+            # camera_refresh: 10                        # seconds between snapshots
+            # tabs: [control, queue, files, history, objects, camera]
+            # default_tab: control
+
+      - type: grid
+        cards:
+          - type: heading
+            heading: Overview
+          - type: tile
+            entity: sensor.workshop_mk4_status
+          - type: tile
+            entity: sensor.workshop_mk4_progress
+          - type: tile
+            entity: sensor.workshop_mk4_print_finishes
+          - type: tile
+            entity: sensor.workshop_mk4_queue
+          - type: tile
+            entity: binary_sensor.workshop_mk4_ready_for_next_print
+          - type: tile
+            entity: sensor.workshop_mk4_last_job
+          - type: heading
+            heading: Temperatures
+          - type: history-graph
+            hours_to_show: 6
+            entities:
+              - entity: sensor.workshop_mk4_nozzle_temperature
+                name: Nozzle
+              - entity: sensor.workshop_mk4_nozzle_target_temperature
+                name: Nozzle target
+              - entity: sensor.workshop_mk4_bed_temperature
+                name: Bed
+              - entity: sensor.workshop_mk4_bed_target_temperature
+                name: Bed target
+          - type: heading
+            heading: Details
+          - type: entities
+            entities:
+              - sensor.workshop_mk4_material
+              - sensor.workshop_mk4_nozzle_diameter
+              - update.workshop_mk4_firmware
+              - binary_sensor.workshop_mk4_online
+          # Prusa camera settings (entity ids start with the camera's name)
+          - type: heading
+            heading: Camera
+          - type: tile
+            entity: select.buddy3d_cam_day_night_mode
+            features:
+              - type: select-options
+          - type: tile
+            entity: switch.buddy3d_cam_light
+          - type: tile
+            entity: switch.buddy3d_cam_continuous_timelapse

@@ -1,0 +1,138 @@
+send_command:
+  fields:
+    device_id: &device
+      required: true
+      selector:
+        device:
+          integration: prusa_connect
+    command:
+      required: true
+      example: SET_SPEED
+      selector:
+        text:
+    kwargs:
+      example: '{"speed": 120}'
+      selector:
+        object:
+
+move:
+  fields:
+    device_id: *device
+    x:
+      selector:
+        number: { min: -250, max: 250, step: 0.1, unit_of_measurement: mm, mode: box }
+    y:
+      selector:
+        number: { min: -250, max: 250, step: 0.1, unit_of_measurement: mm, mode: box }
+    z:
+      selector:
+        number: { min: -250, max: 250, step: 0.05, unit_of_measurement: mm, mode: box }
+    feedrate:
+      selector:
+        number: { min: 1, max: 12000, unit_of_measurement: mm/min, mode: box }
+
+home:
+  fields:
+    device_id: *device
+    axis:
+      default: XYZ
+      selector:
+        select:
+          options: ["XYZ", "XY", "Z", "X", "Y"]
+
+extrude:
+  fields:
+    device_id: *device
+    length:
+      required: true
+      selector:
+        number: { min: -100, max: 100, step: 1, unit_of_measurement: mm, mode: box }
+    feedrate:
+      default: 100
+      selector:
+        number: { min: 1, max: 1200, unit_of_measurement: mm/min, mode: box }
+
+print_file:
+  fields:
+    device_id: *device
+    path:
+      required: true
+      example: /usb/benchy.bgcode
+      selector:
+        text:
+
+queue_add:
+  fields:
+    device_id: *device
+    path:
+      required: true
+      example: /usb/benchy.bgcode
+      selector:
+        text:
+    position:
+      default: -1
+      selector:
+        number: { min: -1, max: 100, mode: box }
+    set_ready:
+      default: false
+      selector:
+        boolean:
+    start_at:
+      selector:
+        datetime:
+
+queue_remove:
+  fields:
+    device_id: *device
+    job_id:
+      required: true
+      selector:
+        number: { min: 0, max: 999999999, mode: box }
+
+queue_move:
+  fields:
+    device_id: *device
+    job_id:
+      required: true
+      selector:
+        number: { min: 0, max: 999999999, mode: box }
+    position:
+      required: true
+      selector:
+        number: { min: -1, max: 100, mode: box }
+
+queue_retry:
+  fields:
+    device_id: *device
+    job_id:
+      required: true
+      selector:
+        number: { min: 0, max: 999999999, mode: box }
+
+queue_clear:
+  fields:
+    device_id: *device
+
+cancel_object:
+  fields:
+    device_id: *device
+    object_id:
+      required: true
+      selector:
+        number: { min: 0, max: 1000, mode: box }
+
+dialog_action:
+  fields:
+    device_id: *device
+    button:
+      required: true
+      example: Continue
+      selector:
+        text:
+
+list_files:
+  fields:
+    device_id: *device
+    path:
+      selector:
+        text:

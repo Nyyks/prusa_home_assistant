@@ -1,498 +1,405 @@
-"""Config flow for Prusa Connect integration.
+"""Config flow for Prusa Connect.
 
-Two connection modes:
-  - Local (PrusaLink): host + API key, validated against the printer's LAN IP.
-  - Cloud (Prusa Connect): Prusa *account* OAuth2 (Authorization-Code + PKCE),
-    mirroring PrusaSlicer. The user logs in via a browser, copies the resulting
-    authorization code, and we exchange it for tokens.
+* Cloud: log in with the Prusa account (e-mail + password, optional 2FA code).
+  All printers of the account (or a selection) become devices of one entry.
+* Cloud (advanced): paste a refresh token taken from the Connect web app.
+* Local: a single printer through PrusaLink (IP + API key).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_create_clientsession, async_get_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .api import (
+    PrusaAccountLogin,
+    PrusaConnectAuthError,
     PrusaConnectClient,
     PrusaConnectError,
     PrusaLinkClient,
-    build_authorize_url,
-    extract_code,
-    generate_pkce_pair,
+    TokenSet,
+    async_refresh_tokens,
 )
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_API_KEY,
-    CONF_AUTH_CODE,
     CONF_CONNECTION_TYPE,
+    CONF_EMAIL,
     CONF_HOST,
+    CONF_OTP,
     CONF_PASSWORD,
     CONF_PRINTER_NAME,
     CONF_PRINTER_TYPE,
-    CONF_PRINTER_UUID,
+    CONF_PRINTERS,
     CONF_REFRESH_TOKEN,
-    CONF_USERNAME,
+    CONF_REMEMBER,
+    CONF_SCAN_INTERVAL,
     CONNECTION_TYPE_CLOUD,
     CONNECTION_TYPE_LOCAL,
+    DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MIN_SCAN_INTERVAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-CONFIG_VERSION = 1
+PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+EMAIL = TextSelector(TextSelectorConfig(type=TextSelectorType.EMAIL, autocomplete="username"))
+
+
+def _printer_label(printer: dict[str, Any]) -> str:
+    name = printer.get("name") or "Printer"
+    model = printer.get("printer_type_name") or printer.get("printer_model")
+    return f"{name} ({model})" if model else name
 
 
 class PrusaConnectConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Prusa Connect."""
 
-    VERSION = CONFIG_VERSION
+    VERSION = 2
 
     def __init__(self) -> None:
-        self._connection_type: str = ""
-        self._api_key: str = ""
-        self._host: str = ""
-        self._printer_name: str = ""
-        self._last_error_detail: str = ""
-        self._validation_failed: bool = False
-        # Cloud / OAuth state
-        self._code_verifier: str = ""
-        self._code_challenge: str = ""
-        self._access_token: str = ""
-        self._refresh_token: str = ""
+        self._session: aiohttp.ClientSession | None = None
+        self._login: PrusaAccountLogin | None = None
+        self._email = ""
+        self._password = ""
+        self._remember = True
+        self._tokens: TokenSet | None = None
         self._printers: list[dict[str, Any]] = []
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> PrusaConnectOptionsFlow:
-        return PrusaConnectOptionsFlow(config_entry)
+        return PrusaConnectOptionsFlow()
 
-    # -- Step 1: choose connection type -------------------------------------
+    @callback
+    def async_remove(self) -> None:
+        self._close_session()
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    def _close_session(self) -> None:
+        # Sessions from async_create_clientsession share HA's connector:
+        # release them with detach() (close() is intentionally disabled).
+        if self._session is not None:
+            self._session.detach()
+        self._session = None
+        self._login = None
+
+    # -- entry point ------------------------------------------------------------
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(step_id="user", menu_options=["cloud", "local", "token"])
+
+    # -- cloud login --------------------------------------------------------------
+
+    async def _do_login(self) -> TokenSet | None:
+        self._close_session()
+        self._session = async_create_clientsession(
+            self.hass, auto_cleanup=False, cookie_jar=aiohttp.CookieJar()
+        )
+        self._login = PrusaAccountLogin(self._session)
+        return await self._login.async_login(self._email, self._password)
+
+    async def _login_form(
+        self, step_id: str, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        detail = ""
         if user_input is not None:
-            self._connection_type = user_input[CONF_CONNECTION_TYPE]
-            _LOGGER.warning("Prusa Connect: connection type: %s", self._connection_type)
-            if self._connection_type == CONNECTION_TYPE_LOCAL:
-                return await self.async_step_local()
-            return await self.async_step_cloud()
+            self._email = user_input[CONF_EMAIL].strip()
+            self._password = user_input[CONF_PASSWORD]
+            self._remember = user_input.get(CONF_REMEMBER, True)
+            try:
+                tokens = await self._do_login()
+            except PrusaConnectAuthError as err:
+                errors["base"], detail = "invalid_auth", str(err)
+            except PrusaConnectError as err:
+                errors["base"], detail = "cannot_connect", str(err)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.exception("Unexpected error during Prusa login")
+                errors["base"], detail = "unknown", str(err)
+            else:
+                if tokens is None:
+                    return await self.async_step_otp()
+                return await self._async_logged_in(tokens)
 
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_EMAIL, default=self._email): EMAIL,
+                vol.Required(CONF_PASSWORD): PASSWORD,
+                vol.Optional(CONF_REMEMBER, default=self._remember): bool,
+            }
+        )
         return self.async_show_form(
-            step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_CONNECTION_TYPE, default=CONNECTION_TYPE_LOCAL): vol.In(
-                        {
-                            CONNECTION_TYPE_LOCAL: "Local (PrusaLink — printer IP + API key)",
-                            CONNECTION_TYPE_CLOUD: "Cloud (Prusa Connect — log in with Prusa account)",
-                        }
-                    ),
-                }
-            ),
+            step_id=step_id,
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"error": detail},
         )
 
-    # -- Local (PrusaLink) ---------------------------------------------------
+    async def async_step_cloud(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self._login_form("cloud", user_input)
 
-    async def async_step_local(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    async def async_step_otp(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-
-        if user_input is not None:
-            host = user_input[CONF_HOST]
-            api_key = user_input[CONF_API_KEY]
-            printer_name = user_input.get(CONF_PRINTER_NAME, "").strip()
-            _LOGGER.warning("Prusa Connect: PrusaLink connection to %s", host)
-
-            session = async_get_clientsession(self.hass)
-            client = PrusaLinkClient(host, api_key, session)
-
-            validated = False
-            serial = host
-            detected_name = ""
-            printer_type = ""
-
+        detail = ""
+        if user_input is not None and self._login is not None:
             try:
-                success, detail = await client.validate()
-                if success:
-                    try:
-                        info = await client.get_info()
-                        serial = info.get("serial", host)
-                        detected_name = info.get("name", info.get("hostname", ""))
-                        printer_type = info.get("type", "")
-                    except PrusaConnectError:
-                        pass
-                    validated = True
-                    self._last_error_detail = ""
-                else:
-                    self._last_error_detail = detail
+                tokens = await self._login.async_submit_otp(user_input[CONF_OTP])
+            except PrusaConnectAuthError as err:
+                errors["base"], detail = "invalid_otp", str(err)
             except PrusaConnectError as err:
-                self._last_error_detail = str(err)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.exception("Unexpected error during PrusaLink setup")
-                self._last_error_detail = f"Unexpected: {err}"
+                errors["base"], detail = "cannot_connect", str(err)
+            else:
+                if tokens is not None:
+                    return await self._async_logged_in(tokens)
+                # Prusa asks for another code (e.g. e-mail verification after 2FA).
+        kind = self._login.code_kind if self._login is not None else "totp"
+        hint = (
+            "the 6-digit code from your authenticator app"
+            if kind == "totp"
+            else "the code Prusa has just sent to your e-mail address"
+        )
+        return self.async_show_form(
+            step_id="otp",
+            data_schema=vol.Schema({vol.Required(CONF_OTP): str}),
+            errors=errors,
+            description_placeholders={"error": detail, "code_hint": hint},
+        )
 
-            if not validated and not self._validation_failed:
-                self._validation_failed = True
-                self._host = host
-                self._api_key = api_key
-                self._printer_name = printer_name
+    async def async_step_token(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        detail = ""
+        if user_input is not None:
+            try:
+                tokens = await async_refresh_tokens(
+                    async_get_clientsession(self.hass), user_input[CONF_REFRESH_TOKEN].strip()
+                )
+            except PrusaConnectAuthError as err:
+                errors["base"], detail = "invalid_auth", str(err)
+            except PrusaConnectError as err:
+                errors["base"], detail = "cannot_connect", str(err)
+            else:
+                self._password = ""
+                return await self._async_logged_in(tokens)
+        return self.async_show_form(
+            step_id="token",
+            data_schema=vol.Schema({vol.Required(CONF_REFRESH_TOKEN): PASSWORD}),
+            errors=errors,
+            description_placeholders={"error": detail},
+        )
+
+    def _cloud_data(self, tokens: TokenSet) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            CONF_CONNECTION_TYPE: CONNECTION_TYPE_CLOUD,
+            CONF_ACCESS_TOKEN: tokens.access_token,
+            CONF_REFRESH_TOKEN: tokens.refresh_token,
+            CONF_EMAIL: self._email,
+        }
+        if self._remember and self._password:
+            data[CONF_PASSWORD] = self._password
+        return data
+
+    async def _async_logged_in(self, tokens: TokenSet) -> ConfigFlowResult:
+        self._close_session()
+        client = PrusaConnectClient(async_get_clientsession(self.hass), tokens)
+        try:
+            printers = await client.get_printers()
+        except PrusaConnectError as err:
+            return self.async_abort(reason="cannot_connect", description_placeholders={"error": str(err)})
+        tokens = client.tokens
+        user_id = tokens.user_id or self._email.lower() or None
+
+        if self.source == SOURCE_REAUTH:
+            entry = self._get_reauth_entry()
+            data = {**entry.data, **self._cloud_data(tokens)}
+            if not (self._remember and self._password):
+                data.pop(CONF_PASSWORD, None)
+            if not data.get(CONF_PRINTERS):
+                data[CONF_PRINTERS] = [str(p["uuid"]) for p in printers if p.get("uuid")]
+            unique_id = entry.unique_id
+            if user_id and not any(
+                e.unique_id == user_id and e.entry_id != entry.entry_id
+                for e in self._async_current_entries()
+            ):
+                unique_id = user_id
+            return self.async_update_reload_and_abort(entry, unique_id=unique_id, data=data)
+
+        if user_id:
+            await self.async_set_unique_id(user_id)
+            self._abort_if_unique_id_configured()
+        self._tokens = tokens
+        self._printers = [p for p in printers if p.get("uuid")]
+        if not self._printers:
+            return self.async_abort(reason="no_printers")
+        return await self.async_step_printers()
+
+    async def async_step_printers(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        choices = {str(p["uuid"]): _printer_label(p) for p in self._printers}
+        if user_input is not None:
+            selected = user_input[CONF_PRINTERS]
+            if not selected:
+                errors["base"] = "no_printers_selected"
+            else:
+                assert self._tokens is not None
+                title = f"Prusa Connect ({self._email})" if self._email else "Prusa Connect"
+                return self.async_create_entry(
+                    title=title,
+                    data={**self._cloud_data(self._tokens), CONF_PRINTERS: selected},
+                )
+        return self.async_show_form(
+            step_id="printers",
+            data_schema=vol.Schema(
+                {vol.Required(CONF_PRINTERS, default=list(choices)): cv.multi_select(choices)}
+            ),
+            errors=errors,
+        )
+
+    # -- reauth -------------------------------------------------------------------
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
+        self._email = entry_data.get(CONF_EMAIL) or ""
+        if entry_data.get(CONF_CONNECTION_TYPE) == CONNECTION_TYPE_LOCAL:
+            return await self.async_step_reauth_local()
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return await self._login_form("reauth_confirm", user_input)
+
+    async def async_step_reauth_local(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            client = PrusaLinkClient(
+                entry.data[CONF_HOST], user_input[CONF_API_KEY], async_get_clientsession(self.hass)
+            )
+            try:
+                await client.validate()
+            except PrusaConnectAuthError:
+                errors["base"] = "invalid_auth"
+            except PrusaConnectError:
                 errors["base"] = "cannot_connect"
             else:
-                final_name = printer_name or detected_name or "Prusa Printer"
-                await self.async_set_unique_id(serial)
-                self._abort_if_unique_id_configured()
+                return self.async_update_reload_and_abort(
+                    entry, data={**entry.data, CONF_API_KEY: user_input[CONF_API_KEY]}
+                )
+        return self.async_show_form(
+            step_id="reauth_local",
+            data_schema=vol.Schema({vol.Required(CONF_API_KEY): str}),
+            errors=errors,
+        )
+
+    # -- local (PrusaLink) ------------------------------------------------------------
+
+    async def async_step_local(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        detail = ""
+        if user_input is not None:
+            host = user_input[CONF_HOST].strip()
+            client = PrusaLinkClient(host, user_input[CONF_API_KEY], async_get_clientsession(self.hass))
+            try:
+                info = await client.validate()
+            except PrusaConnectAuthError as err:
+                errors["base"], detail = "invalid_auth", str(err)
+            except PrusaConnectError as err:
+                errors["base"], detail = "cannot_connect", str(err)
+            else:
+                await self.async_set_unique_id(info.get("serial") or host)
+                self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+                name = (
+                    user_input.get(CONF_PRINTER_NAME)
+                    or info.get("name")
+                    or info.get("hostname")
+                    or "Prusa printer"
+                )
                 return self.async_create_entry(
-                    title=final_name,
+                    title=name,
                     data={
                         CONF_CONNECTION_TYPE: CONNECTION_TYPE_LOCAL,
                         CONF_HOST: host,
-                        CONF_API_KEY: api_key,
-                        CONF_PRINTER_NAME: final_name,
-                        CONF_PRINTER_TYPE: printer_type,
+                        CONF_API_KEY: user_input[CONF_API_KEY],
+                        CONF_PRINTER_NAME: name,
+                        CONF_PRINTER_TYPE: info.get("printer_type") or info.get("text") or "",
                     },
                 )
-
-        description = (
-            "Connect directly to your printer on the local network.\n\n"
-            "Find the API key in your printer's web interface at "
-            "**http://your-printer-ip** → Settings → API Key."
-        )
-        if self._last_error_detail:
-            description += (
-                f"\n\n**Last error:** {self._last_error_detail}"
-                "\n\n**Submit again to save anyway** — you can fix the "
-                "connection later in the integration options."
-            )
-
         return self.async_show_form(
             step_id="local",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_HOST, default=self._host): str,
-                    vol.Required(CONF_API_KEY, default=self._api_key): str,
-                    vol.Optional(
-                        CONF_PRINTER_NAME,
-                        default=self._printer_name or vol.UNDEFINED,
-                    ): str,
+                    vol.Required(CONF_HOST, default=(user_input or {}).get(CONF_HOST, "")): str,
+                    vol.Required(CONF_API_KEY): str,
+                    vol.Optional(CONF_PRINTER_NAME): str,
                 }
             ),
             errors=errors,
-            description_placeholders={"error_detail": self._last_error_detail},
+            description_placeholders={"error": detail},
         )
-
-    # -- Cloud (Prusa Connect OAuth2) ---------------------------------------
-
-    async def async_step_cloud(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Choose how to log in to Prusa Connect: password or browser."""
-        return self.async_show_menu(
-            step_id="cloud",
-            menu_options=["cloud_password", "cloud_browser"],
-        )
-
-    async def async_step_cloud_password(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Log in with Prusa account email + password (no browser needed)."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            username = user_input.get(CONF_USERNAME, "").strip()
-            password = user_input.get(CONF_PASSWORD, "")
-            session = async_get_clientsession(self.hass)
-            client = PrusaConnectClient(session)
-            ok, detail = await client.async_login_password(username, password)
-            if not ok:
-                errors["base"] = "invalid_auth"
-                self._last_error_detail = detail
-            else:
-                self._access_token = client.access_token or ""
-                self._refresh_token = client.refresh_token or ""
-                try:
-                    self._printers = await client.get_printers()
-                except PrusaConnectError as err:
-                    _LOGGER.warning("Prusa Connect: get_printers failed: %s", err)
-                    self._printers = []
-                return await self.async_step_select_printer()
-
-        return self.async_show_form(
-            step_id="cloud_password",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_USERNAME): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
-            description_placeholders={"error_detail": self._last_error_detail},
-        )
-
-    async def async_step_cloud_browser(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Show the login link and accept the pasted authorization code."""
-        errors: dict[str, str] = {}
-
-        # Generate a PKCE pair the first time we show this step.
-        if not self._code_verifier:
-            self._code_verifier, self._code_challenge = generate_pkce_pair()
-
-        authorize_url = build_authorize_url(self._code_challenge)
-
-        if user_input is not None:
-            raw = user_input.get(CONF_AUTH_CODE, "").strip()
-            code = extract_code(raw)
-            if not code:
-                errors["base"] = "invalid_code"
-                self._last_error_detail = "No authorization code was provided."
-            else:
-                session = async_get_clientsession(self.hass)
-                client = PrusaConnectClient(session)
-                ok, detail = await client.async_exchange_code(code, self._code_verifier)
-                if not ok:
-                    errors["base"] = "invalid_auth"
-                    self._last_error_detail = detail
-                    # Regenerate PKCE so the next attempt uses a fresh challenge.
-                    self._code_verifier, self._code_challenge = generate_pkce_pair()
-                else:
-                    self._access_token = client.access_token or ""
-                    self._refresh_token = client.refresh_token or ""
-                    # Fetch the printer list for selection.
-                    try:
-                        self._printers = await client.get_printers()
-                    except PrusaConnectError as err:
-                        _LOGGER.warning("Prusa Connect: get_printers failed: %s", err)
-                        self._printers = []
-                    return await self.async_step_select_printer()
-
-        description = (
-            "**Step 1.** Open this link and log in with your Prusa account, then "
-            "approve access:\n\n"
-            f"[Log in to Prusa Connect]({authorize_url})\n\n"
-            "**Step 2.** Your browser will try to open a `prusaslicer://login…` "
-            "link and show an error — that's expected. Copy the **entire URL** "
-            "from the address bar (it contains `?code=…`) and paste it below. "
-            "You can also paste just the code value."
-        )
-        if self._last_error_detail:
-            description += f"\n\n**Last error:** {self._last_error_detail}"
-
-        return self.async_show_form(
-            step_id="cloud_browser",
-            data_schema=vol.Schema({vol.Required(CONF_AUTH_CODE): str}),
-            errors=errors,
-            description_placeholders={"authorize_url": authorize_url},
-        )
-
-    async def async_step_select_printer(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Pick which printer to add (or enter a UUID manually)."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            uuid = user_input.get(CONF_PRINTER_UUID, "").strip()
-            name = user_input.get(CONF_PRINTER_NAME, "").strip()
-            if not uuid:
-                errors["base"] = "no_printer_selected"
-            else:
-                detected = next(
-                    (p for p in self._printers if self._printer_id(p) == uuid), {}
-                )
-                final_name = (
-                    name
-                    or detected.get("name")
-                    or detected.get("printer_name")
-                    or "Prusa Printer (Cloud)"
-                )
-                ptype = detected.get("printer_type", detected.get("type", ""))
-                await self.async_set_unique_id(uuid)
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=final_name,
-                    data={
-                        CONF_CONNECTION_TYPE: CONNECTION_TYPE_CLOUD,
-                        CONF_ACCESS_TOKEN: self._access_token,
-                        CONF_REFRESH_TOKEN: self._refresh_token,
-                        CONF_PRINTER_UUID: uuid,
-                        CONF_PRINTER_NAME: final_name,
-                        CONF_PRINTER_TYPE: ptype,
-                    },
-                )
-
-        # Build the schema: a dropdown if we discovered printers, else free text.
-        if self._printers:
-            choices = {
-                self._printer_id(p): self._printer_label(p) for p in self._printers
-            }
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_PRINTER_UUID): vol.In(choices),
-                    vol.Optional(CONF_PRINTER_NAME): str,
-                }
-            )
-            description = "Select the printer you want to add to Home Assistant."
-        else:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_PRINTER_UUID): str,
-                    vol.Optional(CONF_PRINTER_NAME): str,
-                }
-            )
-            description = (
-                "Authenticated successfully, but no printers were returned "
-                "automatically. Enter your Printer UUID manually — find it in the "
-                "connect.prusa3d.com URL when viewing your printer."
-            )
-
-        return self.async_show_form(
-            step_id="select_printer",
-            data_schema=schema,
-            errors=errors,
-            description_placeholders={"description": description},
-        )
-
-    @staticmethod
-    def _printer_id(printer: dict[str, Any]) -> str:
-        return str(printer.get("uuid") or printer.get("printer_uuid") or "")
-
-    @staticmethod
-    def _printer_label(printer: dict[str, Any]) -> str:
-        name = printer.get("name") or printer.get("printer_name") or "Printer"
-        ptype = printer.get("printer_type") or printer.get("type") or ""
-        uuid = PrusaConnectConfigFlow._printer_id(printer)
-        label = name
-        if ptype:
-            label += f" ({ptype})"
-        if uuid:
-            label += f" — {uuid[:8]}…"
-        return label
 
 
 class PrusaConnectOptionsFlow(OptionsFlow):
-    """Options flow — edit settings and re-authenticate after setup."""
+    """Options: polling interval and (cloud) printer selection."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        self._config_entry = config_entry
-        self._code_verifier: str = ""
-        self._code_challenge: str = ""
-
-    async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        connection_type = self._config_entry.data.get(
-            CONF_CONNECTION_TYPE, CONNECTION_TYPE_LOCAL
-        )
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self.config_entry
+        cloud = entry.data.get(CONF_CONNECTION_TYPE) != CONNECTION_TYPE_LOCAL
+        choices: dict[str, str] = {}
+        if cloud:
+            runtime = getattr(entry, "runtime_data", None)
+            client = getattr(runtime, "client", None)
+            if client is not None:
+                try:
+                    choices = {
+                        str(p["uuid"]): _printer_label(p)
+                        for p in await client.get_printers()
+                        if p.get("uuid")
+                    }
+                except PrusaConnectError:
+                    choices = {}
+            for uuid in entry.data.get(CONF_PRINTERS) or []:
+                choices.setdefault(uuid, uuid)
 
         if user_input is not None:
-            # A request to re-run the cloud login.
-            if connection_type == CONNECTION_TYPE_CLOUD and user_input.get("reauth"):
-                return await self.async_step_reauth()
+            options = {**entry.options, CONF_SCAN_INTERVAL: user_input[CONF_SCAN_INTERVAL]}
+            data = dict(entry.data)
+            if cloud and choices and user_input.get(CONF_PRINTERS):
+                data[CONF_PRINTERS] = user_input[CONF_PRINTERS]
+            # Apply data + options together and reload once. (The integration
+            # has no update listener: token rotation must not reload it.)
+            if self.hass.config_entries.async_update_entry(entry, data=data, options=options):
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+            return self.async_create_entry(data=options)
 
-            new_data = dict(self._config_entry.data)
-            new_host = user_input.get(CONF_HOST, "").strip()
-            new_api_key = user_input.get(CONF_API_KEY, "").strip()
-            new_name = user_input.get(CONF_PRINTER_NAME, "").strip()
-            new_uuid = user_input.get(CONF_PRINTER_UUID, "").strip()
-            if new_host:
-                new_data[CONF_HOST] = new_host
-            if new_api_key:
-                new_data[CONF_API_KEY] = new_api_key
-            if new_name:
-                new_data[CONF_PRINTER_NAME] = new_name
-            if new_uuid:
-                new_data[CONF_PRINTER_UUID] = new_uuid
-
-            self.hass.config_entries.async_update_entry(
-                self._config_entry,
-                data=new_data,
-                title=new_data.get(CONF_PRINTER_NAME, self._config_entry.title),
-            )
-
-            new_options = dict(self._config_entry.options)
-            scan_interval = user_input.get("scan_interval")
-            if scan_interval is not None:
-                new_options["scan_interval"] = scan_interval
-
-            await self.hass.config_entries.async_reload(self._config_entry.entry_id)
-            return self.async_create_entry(title="", data=new_options)
-
-        current = self._config_entry.data
-        fields: dict[vol.Marker, Any] = {}
-
-        if connection_type == CONNECTION_TYPE_LOCAL:
-            fields[vol.Optional(
-                CONF_HOST,
-                description={"suggested_value": current.get(CONF_HOST, "")},
-            )] = str
-            fields[vol.Optional(
-                CONF_API_KEY,
-                description={"suggested_value": current.get(CONF_API_KEY, "")},
-            )] = str
-
-        fields[vol.Optional(
-            CONF_PRINTER_NAME,
-            description={"suggested_value": current.get(CONF_PRINTER_NAME, "")},
-        )] = str
-
-        if connection_type == CONNECTION_TYPE_CLOUD:
-            fields[vol.Optional(
-                CONF_PRINTER_UUID,
-                description={"suggested_value": current.get(CONF_PRINTER_UUID, "")},
-            )] = str
-            fields[vol.Optional("reauth", default=False)] = bool
-
-        fields[vol.Optional(
-            "scan_interval",
-            default=self._config_entry.options.get("scan_interval", 30),
-        )] = vol.All(vol.Coerce(int), vol.Range(min=10, max=300))
-
+        fields: dict[Any, Any] = {
+            vol.Required(
+                CONF_SCAN_INTERVAL,
+                default=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            ): vol.All(vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=600)),
+        }
+        if cloud and choices:
+            fields[
+                vol.Required(CONF_PRINTERS, default=list(entry.data.get(CONF_PRINTERS) or choices))
+            ] = cv.multi_select(choices)
         return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))
-
-    async def async_step_reauth(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Re-run the Prusa account OAuth login from the options menu."""
-        errors: dict[str, str] = {}
-
-        if not self._code_verifier:
-            self._code_verifier, self._code_challenge = generate_pkce_pair()
-        authorize_url = build_authorize_url(self._code_challenge)
-
-        if user_input is not None:
-            code = extract_code(user_input.get(CONF_AUTH_CODE, ""))
-            session = async_get_clientsession(self.hass)
-            client = PrusaConnectClient(session)
-            ok, detail = await client.async_exchange_code(code, self._code_verifier)
-            if not ok:
-                errors["base"] = "invalid_auth"
-                self._code_verifier, self._code_challenge = generate_pkce_pair()
-            else:
-                new_data = dict(self._config_entry.data)
-                new_data[CONF_ACCESS_TOKEN] = client.access_token
-                new_data[CONF_REFRESH_TOKEN] = client.refresh_token
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry, data=new_data
-                )
-                await self.hass.config_entries.async_reload(
-                    self._config_entry.entry_id
-                )
-                return self.async_create_entry(title="", data=dict(
-                    self._config_entry.options
-                ))
-
-        return self.async_show_form(
-            step_id="reauth",
-            data_schema=vol.Schema({vol.Required(CONF_AUTH_CODE): str}),
-            errors=errors,
-            description_placeholders={"authorize_url": authorize_url},
-        )

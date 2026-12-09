@@ -1,56 +1,108 @@
-"""Button platform for Prusa Connect — pause / resume / stop the print.
-
-Job control is only available over the local PrusaLink API (the cloud API does
-not reliably expose these commands), so these buttons are created for local
-connections only.
-"""
+"""Buttons for Prusa Connect: job control, queue readiness and motion."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-import logging
+from typing import Any
 
-from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.components.button import (
+    ButtonDeviceClass,
+    ButtonEntity,
+    ButtonEntityDescription,
+)
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import PrusaConnectCoordinator, PrusaConnectData
-from .entity import PrusaConnectEntity
-
-_LOGGER = logging.getLogger(__name__)
+from .camera_control import CameraController, async_setup_camera_entities
+from .const import STATE_READY
+from .coordinator import CloudPrinterCoordinator, PrinterCoordinator, PrinterData
+from .entity import PrusaCameraSettingEntity, PrusaPrinterEntity
 
 
 @dataclass(frozen=True, kw_only=True)
-class PrusaConnectButtonDescription(ButtonEntityDescription):
-    """Describes a Prusa Connect control button."""
+class PrusaButtonDescription(ButtonEntityDescription):
+    """Describes a printer command button."""
 
-    action: str
-    available_fn: Callable[[PrusaConnectData], bool]
+    command: str
+    kwargs_fn: Callable[[PrinterCoordinator], dict[str, Any]] = lambda _c: {}
+    available_fn: Callable[[PrinterData], bool] = lambda d: d.is_online
+    local: bool = False
+    optional: bool = False  # only create when the printer reports support
 
 
-BUTTONS: tuple[PrusaConnectButtonDescription, ...] = (
-    PrusaConnectButtonDescription(
+BUTTONS: tuple[PrusaButtonDescription, ...] = (
+    PrusaButtonDescription(
         key="pause",
-        name="Pause",
+        translation_key="pause",
         icon="mdi:pause",
-        action="pause",
-        available_fn=lambda data: data.is_printing,
+        command="PAUSE_PRINT",
+        available_fn=lambda d: d.is_printing,
+        local=True,
     ),
-    PrusaConnectButtonDescription(
+    PrusaButtonDescription(
         key="resume",
-        name="Resume",
+        translation_key="resume",
         icon="mdi:play",
-        action="resume",
-        available_fn=lambda data: data.is_paused,
+        command="RESUME_PRINT",
+        available_fn=lambda d: d.is_paused,
+        local=True,
     ),
-    PrusaConnectButtonDescription(
+    PrusaButtonDescription(
         key="stop",
-        name="Stop",
+        translation_key="stop",
         icon="mdi:stop",
-        action="stop",
-        available_fn=lambda data: data.is_printing or data.is_paused,
+        command="STOP_PRINT",
+        available_fn=lambda d: d.is_printing or d.is_paused,
+        local=True,
+    ),
+    PrusaButtonDescription(
+        key="set_ready",
+        translation_key="set_ready",
+        icon="mdi:check-circle-outline",
+        command="SET_PRINTER_READY",
+        available_fn=lambda d: d.is_online and d.state != STATE_READY,
+    ),
+    PrusaButtonDescription(
+        key="cancel_ready",
+        translation_key="cancel_ready",
+        icon="mdi:close-circle-outline",
+        command="CANCEL_PRINTER_READY",
+        available_fn=lambda d: d.state == STATE_READY,
+    ),
+    PrusaButtonDescription(
+        key="home_xy",
+        translation_key="home_xy",
+        icon="mdi:home-import-outline",
+        command="HOME",
+        kwargs_fn=lambda _c: {"axis": "XY"},
+        available_fn=lambda d: d.is_online and not d.is_printing,
+    ),
+    PrusaButtonDescription(
+        key="home_z",
+        translation_key="home_z",
+        icon="mdi:home-floor-0",
+        command="HOME",
+        kwargs_fn=lambda _c: {"axis": "Z"},
+        available_fn=lambda d: d.is_online and not d.is_printing,
+    ),
+    PrusaButtonDescription(
+        key="unload_filament",
+        translation_key="unload_filament",
+        icon="mdi:printer-3d-nozzle-off",
+        command="UNLOAD_FILAMENT",
+        kwargs_fn=lambda c: c.unload_kwargs() if isinstance(c, CloudPrinterCoordinator) else {},
+        available_fn=lambda d: d.is_online and not d.is_printing,
+    ),
+    PrusaButtonDescription(
+        key="disable_steppers",
+        translation_key="disable_steppers",
+        icon="mdi:engine-off-outline",
+        command="DISABLE_STEPPERS",
+        entity_category=EntityCategory.CONFIG,
+        available_fn=lambda d: d.is_online and not d.is_printing,
+        optional=True,
     ),
 )
 
@@ -60,34 +112,94 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Prusa Connect control buttons (local connections only)."""
-    coordinator: PrusaConnectCoordinator = hass.data[DOMAIN][entry.entry_id]
-    if not coordinator.is_local:
-        return
-    async_add_entities(
-        PrusaConnectButton(coordinator, desc) for desc in BUTTONS
+    """Set up buttons."""
+    entities: list[PrusaButton] = []
+    for coordinator in entry.runtime_data.coordinators.values():
+        data = coordinator.data
+        for description in BUTTONS:
+            if coordinator.is_local:
+                if description.local:
+                    entities.append(PrusaButton(coordinator, description))
+                continue
+            if description.optional and description.command not in data.supported_commands:
+                continue
+            if data.command_supported(description.command):
+                entities.append(PrusaButton(coordinator, description))
+    async_add_entities(entities)
+
+    async_setup_camera_entities(
+        entry,
+        async_add_entities,
+        lambda controller: [
+            PrusaCameraButton(controller, description)
+            for description in CAMERA_BUTTONS
+            if controller.has(description.feature)
+        ],
     )
 
 
-class PrusaConnectButton(PrusaConnectEntity, ButtonEntity):
-    """A pause/resume/stop control button."""
+class PrusaButton(PrusaPrinterEntity, ButtonEntity):
+    """A button sending a command to the printer."""
 
-    entity_description: PrusaConnectButtonDescription
+    entity_description: PrusaButtonDescription
 
     def __init__(
-        self,
-        coordinator: PrusaConnectCoordinator,
-        description: PrusaConnectButtonDescription,
+        self, coordinator: PrinterCoordinator, description: PrusaButtonDescription
     ) -> None:
-        super().__init__(coordinator)
+        super().__init__(coordinator, description.key)
         self.entity_description = description
-        self._attr_unique_id = f"{self._printer_uuid}_{description.key}"
 
     @property
     def available(self) -> bool:
-        return super().available and self.entity_description.available_fn(
-            self.printer_data
+        data = self.printer
+        return (
+            super().available
+            and self.entity_description.available_fn(data)
+            and data.command_available(self.entity_description.command)
         )
 
     async def async_press(self) -> None:
-        await self.coordinator.async_send_command(self.entity_description.action)
+        await self.coordinator.async_command(
+            self.entity_description.command,
+            self.entity_description.kwargs_fn(self.coordinator),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CameraButtonDescription(ButtonEntityDescription):
+    """A camera action."""
+
+    feature: str
+    press_fn: Callable[[CameraController], Awaitable[None]]
+
+
+CAMERA_BUTTONS: tuple[CameraButtonDescription, ...] = (
+    CameraButtonDescription(
+        key="take_snapshot",
+        translation_key="take_snapshot",
+        icon="mdi:camera-iris",
+        feature="GetSnapshot",
+        press_fn=lambda c: c.async_take_snapshot(),
+    ),
+    CameraButtonDescription(
+        key="reboot",
+        translation_key="camera_reboot",
+        device_class=ButtonDeviceClass.RESTART,
+        entity_category=EntityCategory.CONFIG,
+        feature="CameraReboot",
+        press_fn=lambda c: c.async_reboot(),
+    ),
+)
+
+
+class PrusaCameraButton(PrusaCameraSettingEntity, ButtonEntity):
+    """A camera action button."""
+
+    entity_description: CameraButtonDescription
+
+    def __init__(self, controller: CameraController, description: CameraButtonDescription) -> None:
+        super().__init__(controller, description.key)
+        self.entity_description = description
+
+    async def async_press(self) -> None:
+        await self.entity_description.press_fn(self.controller)

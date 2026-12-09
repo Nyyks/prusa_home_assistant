@@ -1,109 +1,556 @@
 {
-  "entity": {
-    "sensor": {
-      "status": { "name": "Status" },
-      "nozzle_temperature": { "name": "Nozzle temperature" },
-      "nozzle_target_temperature": { "name": "Nozzle target temperature" },
-      "bed_temperature": { "name": "Bed temperature" },
-      "bed_target_temperature": { "name": "Bed target temperature" },
-      "progress": { "name": "Progress" },
-      "project_name": { "name": "Project" },
-      "material": { "name": "Material" },
-      "z_height": { "name": "Z height" },
-      "print_speed": { "name": "Print speed" },
-      "flow": { "name": "Flow" },
-      "fan_print": { "name": "Print fan" },
-      "fan_hotend": { "name": "Hotend fan" },
-      "time_remaining": { "name": "Time remaining" },
-      "time_printing": { "name": "Time printing" }
-    },
-    "camera": {
-      "printer_camera": { "name": "Camera" }
-    }
-  },
   "config": {
-    "abort": {
-      "already_configured": "This printer is already configured"
-    },
-    "error": {
-      "invalid_auth": "Login failed — see error details below and try again.",
-      "cannot_connect": "Connection issue — see details below. Submit again to save anyway.",
-      "invalid_code": "No authorization code was found in what you pasted.",
-      "no_printer_selected": "Please select a printer or enter a UUID.",
-      "no_printers": "Connected but no printers found. See details below."
-    },
     "step": {
       "user": {
         "title": "Prusa Connect",
-        "description": "Choose how to connect to your Prusa printer.",
-        "data": {
-          "connection_type": "Connection method"
-        }
-      },
-      "local": {
-        "title": "PrusaLink (Local Connection)",
-        "description": "Connect directly to your printer on the local network.\n\nFind the API key in your printer's web interface at **http://your-printer-ip** → Settings → API Key.",
-        "data": {
-          "host": "Printer IP address or hostname (e.g. 192.168.1.100)",
-          "api_key": "API Key",
-          "printer_name": "Printer name (optional)"
+        "description": "How do you want to connect your Prusa printer(s)?",
+        "menu_options": {
+          "cloud": "Prusa Connect – log in with your Prusa account (recommended)",
+          "local": "PrusaLink – one printer on the local network",
+          "token": "Prusa Connect – paste a refresh token (advanced)"
         }
       },
       "cloud": {
-        "title": "Prusa Connect (Cloud Login)",
-        "description": "Choose how to sign in to your Prusa account.",
-        "menu_options": {
-          "cloud_password": "Email & password (easiest)",
-          "cloud_browser": "Browser login (use if you have two-factor auth)"
+        "title": "Log in to Prusa Connect",
+        "description": "Use the same e-mail and password as on connect.prusa3d.com. If two-factor authentication is enabled you will be asked for the code next.\n\n{error}",
+        "data": {
+          "email": "E-mail",
+          "password": "Password",
+          "remember_credentials": "Remember credentials (log in again automatically if the session expires)"
         }
       },
-      "cloud_password": {
-        "title": "Prusa Account Login",
-        "description": "Sign in with your Prusa account. Your password is used once to obtain access tokens and is **not stored** — only the tokens are saved.\n\nIf your account uses two-factor authentication, go back and choose **Browser login** instead.",
+      "reauth_confirm": {
+        "title": "Log in to Prusa Connect again",
+        "description": "Your Prusa Connect session has expired. Please log in again.\n\n{error}",
         "data": {
-          "username": "Prusa account email",
-          "password": "Password"
+          "email": "E-mail",
+          "password": "Password",
+          "remember_credentials": "Remember credentials (log in again automatically if the session expires)"
         }
       },
-      "cloud_browser": {
-        "title": "Prusa Connect (Browser Login)",
-        "description": "**Step 1.** Open the login link and sign in with your Prusa account, then approve access.\n\n**Step 2.** Your browser will try to open a `prusaslicer://login…` link and show an error — that's expected. Copy the **entire URL** from the address bar (it contains `?code=…`) and paste it below. You can also paste just the code value.\n\nTip: if your browser hides the URL, open the link on a device that does **not** have PrusaSlicer installed (e.g. your phone), where the full `prusaslicer://login?code=…` will be shown.\n\n[Log in to Prusa Connect]({authorize_url})",
+      "otp": {
+        "title": "Verification code",
+        "description": "Prusa asks for a verification code. Enter {code_hint}.\n\n{error}",
         "data": {
-          "auth_code": "Pasted redirect URL or authorization code"
+          "otp": "Code"
         }
       },
-      "select_printer": {
-        "title": "Select Printer",
-        "description": "Select the printer you want to add to Home Assistant.",
+      "token": {
+        "title": "Paste a refresh token",
+        "description": "Log in on connect.prusa3d.com, open the browser developer tools → Application → Local Storage → https://connect.prusa3d.com and copy the value of `auth.refresh_token`. (The browser session will be logged out afterwards.)\n\n{error}",
         "data": {
-          "printer_uuid": "Printer",
-          "printer_name": "Printer name (optional)"
+          "refresh_token": "Refresh token"
+        }
+      },
+      "printers": {
+        "title": "Choose printers",
+        "description": "Select the printers to add to Home Assistant.",
+        "data": {
+          "printers": "Printers"
+        }
+      },
+      "local": {
+        "title": "PrusaLink (local network)",
+        "description": "Connect directly to one printer. Find the API key in the printer menu (Settings → Network → PrusaLink) or the printer's web interface.\n\n{error}",
+        "data": {
+          "host": "IP address or hostname",
+          "api_key": "API key",
+          "printer_name": "Name (optional)"
+        }
+      },
+      "reauth_local": {
+        "title": "PrusaLink API key",
+        "description": "The printer rejected the API key. Enter the current one.",
+        "data": {
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Login failed.",
+      "invalid_otp": "The code was not accepted.",
+      "cannot_connect": "Could not connect.",
+      "no_printers_selected": "Select at least one printer.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This account or printer is already configured.",
+      "reauth_successful": "Logged in again successfully.",
+      "no_printers": "No printers were found in this Prusa account.",
+      "cannot_connect": "Logged in, but the printers could not be loaded: {error}"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Prusa Connect options",
+        "data": {
+          "scan_interval": "Update interval (seconds)",
+          "printers": "Printers"
         }
       }
     }
   },
-  "options": {
-    "error": {
-      "invalid_auth": "Login failed — please try again."
-    },
-    "step": {
-      "init": {
-        "title": "Prusa Connect Configuration",
-        "description": "Update your connection settings. Changes reload the integration automatically. For cloud connections, tick \"Re-authenticate\" to log in again.",
-        "data": {
-          "host": "Printer IP address or hostname",
-          "api_key": "API Key",
-          "printer_name": "Printer name",
-          "printer_uuid": "Printer UUID",
-          "reauth": "Re-authenticate (log in to Prusa account again)",
-          "scan_interval": "Update interval (seconds)"
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "idle": "Idle",
+          "ready": "Ready",
+          "busy": "Busy",
+          "manipulating": "Manipulating",
+          "printing": "Printing",
+          "paused": "Paused",
+          "finished": "Finished",
+          "stopped": "Stopped",
+          "attention": "Attention",
+          "error": "Error",
+          "offline": "Offline",
+          "unknown": "Unknown"
         }
       },
-      "reauth": {
-        "title": "Re-authenticate with Prusa Connect",
-        "description": "Open the login link, sign in, then paste the redirect URL (or code) below.\n\n[Log in to Prusa Connect]({authorize_url})",
-        "data": {
-          "auth_code": "Pasted redirect URL or authorization code"
+      "nozzle_temperature": {
+        "name": "Nozzle temperature"
+      },
+      "nozzle_target_temperature": {
+        "name": "Nozzle target temperature"
+      },
+      "bed_temperature": {
+        "name": "Bed temperature"
+      },
+      "bed_target_temperature": {
+        "name": "Bed target temperature"
+      },
+      "chamber_temperature": {
+        "name": "Chamber temperature"
+      },
+      "progress": {
+        "name": "Progress"
+      },
+      "project_name": {
+        "name": "Job"
+      },
+      "time_remaining": {
+        "name": "Time remaining"
+      },
+      "time_printing": {
+        "name": "Time printing"
+      },
+      "print_end": {
+        "name": "Print finishes"
+      },
+      "print_start": {
+        "name": "Print started"
+      },
+      "material": {
+        "name": "Material"
+      },
+      "z_height": {
+        "name": "Z height"
+      },
+      "print_speed": {
+        "name": "Print speed"
+      },
+      "flow": {
+        "name": "Flow"
+      },
+      "fan_hotend": {
+        "name": "Hotend fan"
+      },
+      "fan_print": {
+        "name": "Print fan"
+      },
+      "queue": {
+        "name": "Queue"
+      },
+      "last_job": {
+        "name": "Last job",
+        "state": {
+          "completed": "Completed",
+          "failed": "Failed",
+          "stopped": "Stopped",
+          "unknown": "Unknown"
+        }
+      },
+      "attention": {
+        "name": "Printer message"
+      },
+      "nozzle_diameter": {
+        "name": "Nozzle diameter"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "ip_address": {
+        "name": "IP address"
+      },
+      "camera_wifi_signal": {
+        "name": "Wi-Fi signal"
+      },
+      "camera_sd_free": {
+        "name": "SD card free space"
+      },
+      "camera_mcu_temperature": {
+        "name": "Chip temperature"
+      },
+      "camera_temperature": {
+        "name": "Temperature"
+      },
+      "camera_humidity": {
+        "name": "Humidity"
+      }
+    },
+    "binary_sensor": {
+      "online": {
+        "name": "Online"
+      },
+      "printing": {
+        "name": "Printing"
+      },
+      "attention_required": {
+        "name": "Attention required"
+      },
+      "ready": {
+        "name": "Ready for next print"
+      },
+      "camera_connection": {
+        "name": "Connection"
+      }
+    },
+    "button": {
+      "pause": {
+        "name": "Pause print"
+      },
+      "resume": {
+        "name": "Resume print"
+      },
+      "stop": {
+        "name": "Stop print"
+      },
+      "set_ready": {
+        "name": "Set printer ready"
+      },
+      "cancel_ready": {
+        "name": "Cancel printer ready"
+      },
+      "home_xy": {
+        "name": "Home X/Y"
+      },
+      "home_z": {
+        "name": "Home Z"
+      },
+      "unload_filament": {
+        "name": "Unload filament"
+      },
+      "disable_steppers": {
+        "name": "Disable steppers"
+      },
+      "take_snapshot": {
+        "name": "Take snapshot"
+      },
+      "camera_reboot": {
+        "name": "Restart"
+      }
+    },
+    "number": {
+      "set_nozzle_temperature": {
+        "name": "Nozzle target"
+      },
+      "set_bed_temperature": {
+        "name": "Bed target"
+      },
+      "set_print_speed": {
+        "name": "Speed"
+      },
+      "set_flow": {
+        "name": "Flow factor"
+      },
+      "set_chamber_temperature": {
+        "name": "Chamber target"
+      },
+      "set_chamber_light": {
+        "name": "Chamber light"
+      },
+      "snapshot_interval": {
+        "name": "Snapshot interval"
+      },
+      "timelapse_interval": {
+        "name": "Timelapse interval"
+      },
+      "speaker_volume": {
+        "name": "Speaker volume"
+      }
+    },
+    "camera": {
+      "printer_camera": {
+        "name": "Camera"
+      },
+      "job_preview": {
+        "name": "Print preview"
+      }
+    },
+    "select": {
+      "camera_mode": {
+        "name": "Day/night mode",
+        "state": {
+          "auto": "Auto",
+          "day": "Day",
+          "night": "Night (IR)"
+        }
+      },
+      "video_quality": {
+        "name": "Video quality",
+        "state": {
+          "sd": "SD",
+          "hd": "HD",
+          "fhd": "Full HD"
+        }
+      },
+      "camera_rotation": {
+        "name": "Image rotation",
+        "state": {
+          "0": "0°",
+          "90": "90°",
+          "180": "180°",
+          "270": "270°"
+        }
+      },
+      "stream_mode": {
+        "name": "Stream",
+        "state": {
+          "off": "Off",
+          "rtsp": "RTSP (local network)",
+          "webrtc": "WebRTC (live view)"
+        }
+      }
+    },
+    "switch": {
+      "camera_light": {
+        "name": "Light"
+      },
+      "timelapse": {
+        "name": "Continuous timelapse"
+      }
+    },
+    "update": {
+      "firmware": {
+        "name": "Firmware"
+      }
+    }
+  },
+  "services": {
+    "send_command": {
+      "name": "Send command",
+      "description": "Send any command supported by the printer through Prusa Connect.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "command": {
+          "name": "Command",
+          "description": "Command name, e.g. PAUSE_PRINT, SET_SPEED, MOVE_Z."
+        },
+        "kwargs": {
+          "name": "Arguments",
+          "description": "Command arguments, e.g. {\"speed\": 120}."
+        }
+      }
+    },
+    "move": {
+      "name": "Move axes",
+      "description": "Move the print head / bed relative to the current position.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "x": {
+          "name": "X",
+          "description": "Relative X movement in mm."
+        },
+        "y": {
+          "name": "Y",
+          "description": "Relative Y movement in mm."
+        },
+        "z": {
+          "name": "Z",
+          "description": "Relative Z movement in mm."
+        },
+        "feedrate": {
+          "name": "Feedrate",
+          "description": "Feedrate in mm/min."
+        }
+      }
+    },
+    "home": {
+      "name": "Home axes",
+      "description": "Home the given axes.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "axis": {
+          "name": "Axes",
+          "description": "XY, Z or XYZ."
+        }
+      }
+    },
+    "extrude": {
+      "name": "Extrude / retract",
+      "description": "Extrude (positive) or retract (negative) filament.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "length": {
+          "name": "Length",
+          "description": "Length in mm; negative to retract."
+        },
+        "feedrate": {
+          "name": "Feedrate",
+          "description": "Feedrate in mm/min."
+        }
+      }
+    },
+    "print_file": {
+      "name": "Print file",
+      "description": "Start printing a file from the printer storage.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "path": {
+          "name": "Path",
+          "description": "File path on the printer, e.g. /usb/benchy.bgcode."
+        }
+      }
+    },
+    "queue_add": {
+      "name": "Add to queue",
+      "description": "Add a file from the printer storage to the print queue.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "path": {
+          "name": "Path",
+          "description": "File path on the printer."
+        },
+        "position": {
+          "name": "Position",
+          "description": "0 = next, -1 = last."
+        },
+        "set_ready": {
+          "name": "Set printer ready",
+          "description": "Mark the printer ready so the job starts automatically."
+        },
+        "start_at": {
+          "name": "Start at",
+          "description": "Schedule the job (optional)."
+        }
+      }
+    },
+    "queue_remove": {
+      "name": "Remove from queue",
+      "description": "Remove a planned job.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "job_id": {
+          "name": "Job ID",
+          "description": "ID of the queued job."
+        }
+      }
+    },
+    "queue_move": {
+      "name": "Move queue item",
+      "description": "Change the position of a planned job.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "job_id": {
+          "name": "Job ID",
+          "description": "ID of the queued job."
+        },
+        "position": {
+          "name": "Position",
+          "description": "New position (0 = next)."
+        }
+      }
+    },
+    "queue_retry": {
+      "name": "Retry queue item",
+      "description": "Retry a rejected planned job.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "job_id": {
+          "name": "Job ID",
+          "description": "ID of the queued job."
+        }
+      }
+    },
+    "queue_clear": {
+      "name": "Clear queue",
+      "description": "Remove all planned jobs.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        }
+      }
+    },
+    "cancel_object": {
+      "name": "Cancel object",
+      "description": "Cancel one object of the running print.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "object_id": {
+          "name": "Object ID",
+          "description": "ID from the Job sensor's cancelable_objects attribute."
+        }
+      }
+    },
+    "dialog_action": {
+      "name": "Answer printer dialog",
+      "description": "Press a button of the dialog the printer is showing.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "button": {
+          "name": "Button",
+          "description": "Button label, as listed in the Printer message sensor."
+        }
+      }
+    },
+    "list_files": {
+      "name": "List files",
+      "description": "List storages and files on the printer.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The printer."
+        },
+        "path": {
+          "name": "Folder",
+          "description": "Folder to list (optional)."
         }
       }
     }

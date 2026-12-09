@@ -1,419 +1,861 @@
-"""DataUpdateCoordinator for Prusa Connect."""
+"""Data coordinators for Prusa Connect (cloud) and PrusaLink (local) printers."""
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import PrusaConnectClient, PrusaConnectError, PrusaLinkClient
+from .api import (
+    PrusaConnectAuthError,
+    PrusaConnectClient,
+    PrusaConnectCommandError,
+    PrusaConnectError,
+    PrusaLinkClient,
+)
 from .const import (
-    CONF_ACCESS_TOKEN,
-    CONF_API_KEY,
-    CONF_CONNECTION_TYPE,
-    CONF_HOST,
-    CONF_PRINTER_UUID,
-    CONF_REFRESH_TOKEN,
-    CONNECTION_TYPE_LOCAL,
+    CAMERAS_REFRESH,
+    COMMANDS_REFRESH,
+    CONNECT_URL,
     DOMAIN,
+    FIRMWARE_DOWNLOADS_URL,
+    FIRMWARE_INSTALL_TIMEOUT,
+    FIRMWARE_PAGES,
+    FIRMWARE_TRANSFER_TIMEOUT,
+    HISTORY_REFRESH,
+    JOB_DETAIL_REFRESH,
+    MATERIAL_TEMPERATURES,
+    QUEUE_REFRESH,
+    STATE_OFFLINE,
+    STATE_PAUSED,
+    STATE_PRINTING,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-UPDATE_INTERVAL = timedelta(seconds=30)
+FIRMWARE_POLL_SECONDS = 5
 
 
-class PrusaConnectData:
-    """Structured container for printer data."""
+def _num(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
-    def __init__(self) -> None:
-        self.printer_info: dict[str, Any] = {}
-        self.status: dict[str, Any] = {}
-        self.printer_status: dict[str, Any] = {}
-        self.job: dict[str, Any] | None = None
-        self.job_file: dict[str, Any] = {}
+
+@dataclass
+class PrinterData:
+    """Normalised snapshot of one printer."""
+
+    printer: dict[str, Any] = field(default_factory=dict)
+    job: dict[str, Any] | None = None
+    job_detail: dict[str, Any] | None = None
+    queue: list[dict[str, Any]] = field(default_factory=list)
+    queue_total: int = 0
+    history: list[dict[str, Any]] = field(default_factory=list)
+    cameras: list[dict[str, Any]] = field(default_factory=list)
+    supported_commands: dict[str, dict[str, Any]] = field(default_factory=dict)
+    printer_type: dict[str, Any] = field(default_factory=dict)
+    is_local: bool = False
+
+    # -- identity ---------------------------------------------------------------
 
     @property
-    def printer_name(self) -> str:
-        return self.printer_info.get("name", self.printer_info.get("hostname", "Prusa Printer"))
+    def name(self) -> str | None:
+        return self.printer.get("name") or self.printer.get("hostname")
 
     @property
-    def printer_type(self) -> str:
-        return self.printer_info.get("printer_type", self.printer_info.get("type", ""))
+    def model(self) -> str | None:
+        return (
+            self.printer.get("printer_type_name")
+            or self.printer.get("printer_model")
+            or self.printer.get("type")
+        )
 
     @property
-    def serial_number(self) -> str:
-        return self.printer_info.get("serial", self.printer_info.get("serialNumber", ""))
+    def firmware(self) -> str | None:
+        return self.printer.get("firmware")
 
     @property
-    def firmware_version(self) -> str:
-        return self.printer_info.get("firmware", "")
+    def serial(self) -> str | None:
+        return self.printer.get("sn") or self.printer.get("serial")
+
+    @property
+    def ip_address(self) -> str | None:
+        info = self.printer.get("network_info") or {}
+        return info.get("lan_ipv4") or info.get("wifi_ipv4") or self.printer.get("ip")
+
+    # -- state ------------------------------------------------------------------
 
     @property
     def state(self) -> str:
-        s = self.printer_status.get("state", "")
-        if not s:
-            s = self.status.get("state", self.status.get("printer_state", "UNKNOWN"))
-        return str(s).upper()
-
-    @property
-    def nozzle_temp(self) -> float | None:
-        return self._float("temp_nozzle", "nozzle_temp", "nozzle_temperature")
-
-    @property
-    def bed_temp(self) -> float | None:
-        return self._float("temp_bed", "bed_temp", "bed_temperature")
-
-    @property
-    def nozzle_target_temp(self) -> float | None:
-        return self._float("target_nozzle", "temp_nozzle_target", "nozzle_target")
-
-    @property
-    def bed_target_temp(self) -> float | None:
-        return self._float("target_bed", "temp_bed_target", "bed_target")
-
-    @property
-    def progress(self) -> int | None:
-        val = self._job_field("progress")
-        if val is not None:
-            try:
-                return int(float(val))
-            except (ValueError, TypeError):
-                pass
-        return None
-
-    @property
-    def print_speed(self) -> int | None:
-        return self._int("speed", "printing_speed")
-
-    @property
-    def flow_factor(self) -> int | None:
-        return self._int("flow", "flow_factor")
-
-    @property
-    def z_height(self) -> float | None:
-        return self._float("axis_z", "pos_z_mm")
-
-    @property
-    def fan_hotend(self) -> int | None:
-        # Firmware sends "fan_extruder" while printing; "fan_hotend" otherwise.
-        return self._int("fan_hotend", "fan_extruder")
-
-    @property
-    def fan_print(self) -> int | None:
-        return self._int("fan_print")
-
-    @property
-    def material(self) -> str | None:
-        # Cloud nests material under "filament" and under the active tool.
-        direct = self.printer_status.get("material") or self.printer_info.get("material")
-        if direct:
-            return direct
-        filament = self.printer_info.get("filament")
-        if isinstance(filament, dict) and filament.get("material"):
-            return filament["material"]
-        tools = self.printer_info.get("tools")
-        if isinstance(tools, dict):
-            for tool in tools.values():
-                if isinstance(tool, dict) and tool.get("active") and tool.get("material"):
-                    return tool["material"]
-            for tool in tools.values():
-                if isinstance(tool, dict) and tool.get("material"):
-                    return tool["material"]
-        return None
-
-    @property
-    def project_name(self) -> str | None:
-        if self.job_file:
-            return self.job_file.get("display_name", self.job_file.get("name"))
-        return self.printer_status.get("project_name")
-
-    @property
-    def time_remaining(self) -> int | None:
-        val = self._job_field("time_remaining")
-        if val is not None:
-            try:
-                return int(val)
-            except (ValueError, TypeError):
-                pass
-        return None
-
-    @property
-    def time_printing(self) -> int | None:
-        val = self._job_field("time_printing")
-        if val is not None:
-            try:
-                return int(val)
-            except (ValueError, TypeError):
-                pass
-        return None
-
-    @property
-    def job_id(self) -> int | None:
-        if self.job:
-            val = self.job.get("id")
-            if val is not None:
-                try:
-                    return int(val)
-                except (ValueError, TypeError):
-                    return None
-        return None
-
-    @property
-    def thumbnail_path(self) -> str | None:
-        # Local PrusaLink: file.refs.thumbnail / .icon (a printer-relative path).
-        refs = self.job_file.get("refs") if self.job_file else None
-        if isinstance(refs, dict):
-            return refs.get("thumbnail") or refs.get("icon")
-        return None
-
-    @property
-    def cloud_preview_url(self) -> str | None:
-        # Cloud: job_info.preview_url (an absolute connect.prusa3d.com URL).
-        if self.job:
-            url = self.job.get("preview_url") or self.job.get("preview")
-            if url:
-                return url
-        if self.job_file:
-            return self.job_file.get("preview_url")
-        return None
-
-    @property
-    def thumbnail_ref(self) -> str | None:
-        """Whichever thumbnail reference is available (local path or cloud URL)."""
-        return self.thumbnail_path or self.cloud_preview_url
-
-    @property
-    def is_printing(self) -> bool:
-        return self.state in ("PRINTING", "BUSY")
-
-    @property
-    def is_paused(self) -> bool:
-        return self.state in ("PAUSED", "PAUSING")
+        for key in ("connect_state", "printer_state", "state"):
+            value = self.printer.get(key)
+            if value:
+                return str(value).upper()
+        return "UNKNOWN"
 
     @property
     def is_online(self) -> bool:
-        return self.state not in ("OFFLINE", "UNKNOWN", "")
+        return self.state not in (STATE_OFFLINE, "UNKNOWN")
 
     @property
-    def camera_url(self) -> str | None:
-        return self.printer_info.get("camera_url")
+    def is_printing(self) -> bool:
+        return self.state == STATE_PRINTING
 
-    def _float(self, *keys: str) -> float | None:
-        for k in keys:
-            for src in (self.printer_status, self.status):
-                val = src.get(k)
-                if val is not None:
-                    try:
-                        return float(val)
-                    except (ValueError, TypeError):
-                        pass
+    @property
+    def is_paused(self) -> bool:
+        return self.state in (STATE_PAUSED, "PAUSING")
+
+    @property
+    def has_job(self) -> bool:
+        """A current (or just finished, not yet cleared) job exists."""
+        return self.job is not None and self.state not in (STATE_OFFLINE, "IDLE", "READY")
+
+    @property
+    def dialog(self) -> dict[str, Any] | None:
+        dialog = self.printer.get("dialog_info")
+        return dialog if isinstance(dialog, dict) and dialog else None
+
+    # -- telemetry --------------------------------------------------------------
+
+    @property
+    def temps(self) -> dict[str, Any]:
+        temp = self.printer.get("temp")
+        return temp if isinstance(temp, dict) else {}
+
+    def _tool(self) -> dict[str, Any]:
+        tools = self.printer.get("tools")
+        if isinstance(tools, dict) and tools:
+            for tool in tools.values():
+                if isinstance(tool, dict) and tool.get("active"):
+                    return tool
+            first = next(iter(tools.values()))
+            return first if isinstance(first, dict) else {}
+        return {}
+
+    @property
+    def nozzle_temp(self) -> float | None:
+        return _num(self.temps.get("temp_nozzle", self._tool().get("temp")))
+
+    @property
+    def nozzle_target(self) -> float | None:
+        return _num(self.temps.get("target_nozzle"))
+
+    @property
+    def bed_temp(self) -> float | None:
+        return _num(self.temps.get("temp_bed"))
+
+    @property
+    def bed_target(self) -> float | None:
+        return _num(self.temps.get("target_bed"))
+
+    @property
+    def chamber(self) -> dict[str, Any]:
+        chamber = self.printer.get("chamber")
+        return chamber if isinstance(chamber, dict) else {}
+
+    @property
+    def chamber_temp(self) -> float | None:
+        return _num(self.chamber.get("temp", self.temps.get("temp_chamber")))
+
+    @property
+    def chamber_target(self) -> float | None:
+        return _num(self.chamber.get("target_temp"))
+
+    @property
+    def chamber_led(self) -> float | None:
+        return _num(self.chamber.get("led_intensity"))
+
+    @property
+    def speed(self) -> float | None:
+        return _num(self.printer.get("speed"))
+
+    @property
+    def flow(self) -> float | None:
+        return _num(self.printer.get("flow"))
+
+    @property
+    def axis_z(self) -> float | None:
+        return _num(self.printer.get("axis_z"))
+
+    @property
+    def fan_hotend(self) -> float | None:
+        return _num(self._tool().get("fan_hotend", self.printer.get("fan_hotend", self.printer.get("fan_extruder"))))
+
+    @property
+    def fan_print(self) -> float | None:
+        return _num(self._tool().get("fan_print", self.printer.get("fan_print")))
+
+    @property
+    def nozzle_diameter(self) -> float | None:
+        return _num(self._tool().get("nozzle_diameter", self.printer.get("nozzle_diameter")))
+
+    @property
+    def material(self) -> str | None:
+        tool = self._tool()
+        if tool.get("material") and tool.get("material") != "---":
+            return tool["material"]
+        filament = self.printer.get("filament")
+        if isinstance(filament, dict) and filament.get("material") not in (None, "---"):
+            return filament["material"]
         return None
 
-    def _int(self, *keys: str) -> int | None:
-        for k in keys:
-            for src in (self.printer_status, self.status):
-                val = src.get(k)
-                if val is not None:
-                    try:
-                        return int(val)
-                    except (ValueError, TypeError):
-                        pass
-        return None
+    # -- job --------------------------------------------------------------------
 
-    def _job_field(self, key: str) -> Any:
-        if self.job:
-            val = self.job.get(key)
-            if val is not None:
-                return val
-        return self.printer_status.get(key, self.status.get(key))
+    def _job(self, key: str) -> Any:
+        return (self.job or {}).get(key) if self.has_job else None
+
+    @property
+    def job_id(self) -> int | None:
+        value = (self.job or {}).get("id")
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def job_name(self) -> str | None:
+        job = self.job or {}
+        if not self.has_job:
+            return None
+        file = job.get("file") if isinstance(job.get("file"), dict) else {}
+        return job.get("display_name") or file.get("display_name") or file.get("name") or job.get("path")
+
+    @property
+    def progress(self) -> float | None:
+        return _num(self._job("progress"))
+
+    @property
+    def time_remaining(self) -> int | None:
+        value = _num(self._job("time_remaining"))
+        return int(value) if value is not None and value >= 0 else None
+
+    @property
+    def time_printing(self) -> int | None:
+        value = _num(self._job("time_printing"))
+        return int(value) if value is not None else None
+
+    @property
+    def job_start(self) -> float | None:
+        return _num(self._job("start"))
+
+    @property
+    def preview_url(self) -> str | None:
+        job = self.job or {}
+        if not self.has_job:
+            return None
+        file = job.get("file") if isinstance(job.get("file"), dict) else {}
+        refs = file.get("refs") if isinstance(file.get("refs"), dict) else {}
+        return job.get("preview_url") or file.get("preview_url") or refs.get("thumbnail") or refs.get("icon")
+
+    @property
+    def cancelable_objects(self) -> list[dict[str, Any]]:
+        detail = self.job_detail or {}
+        if detail.get("id") != self.job_id:
+            return []
+        cancelable = detail.get("cancelable") or {}
+        objects = cancelable.get("objects") if isinstance(cancelable, dict) else None
+        if objects is None:
+            objects = detail.get("cancelable_objects")
+        return [
+            {"id": o.get("id"), "name": o.get("name"), "canceled": bool(o.get("canceled"))}
+            for o in objects or []
+            if isinstance(o, dict)
+        ]
+
+    @property
+    def last_job(self) -> dict[str, Any] | None:
+        return self.history[0] if self.history else None
+
+    # -- commands ---------------------------------------------------------------
+
+    # -- firmware ---------------------------------------------------------------
+
+    @property
+    def firmware_support(self) -> dict[str, Any]:
+        support = self.printer.get("support")
+        return support if isinstance(support, dict) else {}
+
+    @property
+    def firmware_installed(self) -> str | None:
+        return self.firmware_support.get("current") or self.firmware
+
+    @property
+    def firmware_latest(self) -> str | None:
+        return self.firmware_support.get("latest") or None
+
+    @property
+    def firmware_update_allowed(self) -> bool:
+        """Connect offers remote firmware updates for this printer (web app rule)."""
+        allowed = self.printer.get("allowed_functionalities")
+        if not isinstance(allowed, list) or "fw_update" not in allowed:
+            return False
+        maker = self.printer.get("decision_maker")
+        return maker in (None, "firmware")
+
+    @property
+    def firmware_release_url(self) -> str | None:
+        slug = FIRMWARE_PAGES.get(str(self.printer.get("printer_type")))
+        return f"{FIRMWARE_DOWNLOADS_URL}/{slug}" if slug else None
+
+    def command_available(self, command: str) -> bool:
+        """Whether ``command`` is supported and executable in the current state."""
+        if not self.is_online:
+            return False
+        if self.is_local or not self.supported_commands:
+            return True
+        definition = self.supported_commands.get(command)
+        if definition is None:
+            return False
+        states = definition.get("executable_from_state") or []
+        return not states or self.state in states
+
+    def command_supported(self, command: str) -> bool:
+        if self.is_local:
+            return False
+        if not self.supported_commands:
+            return True
+        return command in self.supported_commands
+
+    def type_param(self, name: str) -> dict[str, Any]:
+        params = self.printer_type.get("parameters") or {}
+        value = params.get(name)
+        return value if isinstance(value, dict) else {}
 
 
-class PrusaConnectCoordinator(DataUpdateCoordinator[PrusaConnectData]):
-    """Coordinator to manage fetching Prusa Connect data."""
+class PrinterCoordinator(DataUpdateCoordinator[PrinterData]):
+    """Base coordinator for a single printer."""
 
     config_entry: ConfigEntry
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        self._connection_type = entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TYPE_LOCAL)
-        session = async_get_clientsession(hass)
-
-        self._entry = entry
-
-        if self._connection_type == CONNECTION_TYPE_LOCAL:
-            self._local_client = PrusaLinkClient(
-                entry.data[CONF_HOST], entry.data[CONF_API_KEY], session
-            )
-            self._cloud_client = None
-            self._printer_uuid = None
-        else:
-            self._local_client = None
-            self._cloud_client = PrusaConnectClient(
-                session,
-                access_token=entry.data.get(CONF_ACCESS_TOKEN),
-                refresh_token=entry.data.get(CONF_REFRESH_TOKEN),
-                token_updated=self._async_persist_tokens,
-            )
-            self._printer_uuid = entry.data.get(CONF_PRINTER_UUID)
-
-        self.printer_data = PrusaConnectData()
-
-        interval = timedelta(
-            seconds=entry.options.get("scan_interval", 30)
-        )
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, printer_id: str, interval: int
+    ) -> None:
         super().__init__(
             hass,
             _LOGGER,
-            name=DOMAIN,
-            update_interval=interval,
+            name=f"{DOMAIN}_{printer_id}",
+            update_interval=timedelta(seconds=interval),
             config_entry=entry,
         )
+        self.printer_id = printer_id
+        self.data = PrinterData()
 
     @property
     def is_local(self) -> bool:
-        """True if this is a local PrusaLink connection."""
-        return self._local_client is not None
+        return False
 
-    async def async_get_thumbnail(self) -> bytes | None:
-        """Fetch the current print's thumbnail PNG (local or cloud)."""
-        if self._local_client:
-            path = self.printer_data.thumbnail_path
-            if not path:
-                return None
-            return await self._local_client.get_image(path)
-        if self._cloud_client:
-            url = self.printer_data.cloud_preview_url
-            if not url:
-                return None
-            return await self._cloud_client.get_image(url)
+    @property
+    def configuration_url(self) -> str | None:
         return None
 
-    async def async_send_command(self, action: str) -> None:
-        """Send a job control command (pause/resume/stop). Local only."""
-        if not self._local_client:
-            raise PrusaConnectError(
-                "Job control is only available for local connections."
-            )
-        job_id = self.printer_data.job_id
-        if job_id is None:
-            raise PrusaConnectError("No active job to control.")
-        if action == "pause":
-            await self._local_client.pause_job(job_id)
-        elif action == "resume":
-            await self._local_client.resume_job(job_id)
-        elif action == "stop":
-            await self._local_client.stop_job(job_id)
-        else:
-            raise PrusaConnectError(f"Unknown command: {action}")
-        await self.async_request_refresh()
+    async def async_command(self, command: str, kwargs: dict[str, Any] | None = None) -> Any:
+        raise NotImplementedError
 
-    async def _async_persist_tokens(self, access_token: str, refresh_token: str) -> None:
-        """Persist refreshed OAuth tokens back to the config entry."""
-        new_data = dict(self._entry.data)
-        if (
-            new_data.get(CONF_ACCESS_TOKEN) == access_token
-            and new_data.get(CONF_REFRESH_TOKEN) == refresh_token
-        ):
-            return
-        new_data[CONF_ACCESS_TOKEN] = access_token
-        new_data[CONF_REFRESH_TOKEN] = refresh_token
-        self.hass.config_entries.async_update_entry(self._entry, data=new_data)
-        _LOGGER.debug("Prusa Connect: persisted refreshed OAuth tokens")
+    async def async_get_preview(self) -> bytes | None:
+        raise NotImplementedError
 
-    async def _async_update_data(self) -> PrusaConnectData:
+    async def async_list_files(self, path: str | None = None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def async_print_file(self, path: str) -> None:
+        raise NotImplementedError
+
+    def _raise(self, err: PrusaConnectError) -> None:
+        if isinstance(err, PrusaConnectAuthError):
+            self.config_entry.async_start_reauth(self.hass)
+            raise HomeAssistantError(f"Prusa Connect authentication failed: {err}") from err
+        raise HomeAssistantError(str(err)) from err
+
+
+class CloudPrinterCoordinator(PrinterCoordinator):
+    """Polls one printer through the Prusa Connect cloud API."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client: PrusaConnectClient,
+        uuid: str,
+        interval: int,
+        printer_types: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(hass, entry, uuid, interval)
+        self.client = client
+        self.uuid = uuid
+        self._printer_types = printer_types or {}
+        self._last: dict[str, float] = {}
+        self.data = PrinterData()
+        # Firmware update in progress: phase "transfer" or "install".
+        self.firmware_phase: str | None = None
+        self.firmware_progress: float | None = None
+        self.firmware_target: str | None = None
+        self._firmware_since = 0.0
+
+    @property
+    def configuration_url(self) -> str:
+        return f"{CONNECT_URL}/printer/{self.uuid}"
+
+    def _due(self, key: str, every: float, force: bool = False) -> bool:
+        now = time.monotonic()
+        last = self._last.get(key)
+        if force or last is None or now - last >= every:
+            self._last[key] = now
+            return True
+        return False
+
+    def force_refresh(self, *keys: str) -> None:
+        for key in keys:
+            self._last.pop(key, None)
+
+    async def _async_update_data(self) -> PrinterData:
         try:
-            if self._local_client:
-                await self._update_local()
-            else:
-                await self._update_cloud()
-            return self.printer_data
+            return await self._fetch()
+        except PrusaConnectAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
         except PrusaConnectError as err:
-            raise UpdateFailed(f"Error communicating with Prusa: {err}") from err
+            raise UpdateFailed(str(err)) from err
 
-    async def _update_local(self) -> None:
-        client = self._local_client
-        assert client is not None
-
-        try:
-            info = await client.get_info()
-            self.printer_data.printer_info = info
-        except PrusaConnectError:
-            pass
-
-        status = await client.get_status()
-        self.printer_data.status = status
-        # Flatten nested sub-objects (printer/temp) so the data properties find
-        # values regardless of nesting, matching the cloud path.
-        merged: dict[str, Any] = dict(status)
-        for sub_key in ("printer", "temp"):
-            sub = status.get(sub_key)
-            if isinstance(sub, dict):
-                merged.update(sub)
-        self.printer_data.printer_status = merged
-
-        job_data = status.get("job")
-        if job_data:
-            self.printer_data.job = job_data
-        else:
-            job = await client.get_job()
-            self.printer_data.job = job
-
-        if self.printer_data.job:
-            self.printer_data.job_file = self.printer_data.job.get("file", {})
-
-    async def _update_cloud(self) -> None:
-        client = self._cloud_client
-        uuid = self._printer_uuid
-        assert client is not None
-
-        # If we don't have a UUID yet, try to discover the first printer.
-        if not uuid:
-            printers = await client.get_printers()
-            if not printers:
-                raise PrusaConnectError("No printers found on the Prusa account.")
-            uuid = printers[0].get("uuid") or printers[0].get("printer_uuid")
-            self._printer_uuid = uuid
-
-        printer = await client.get_printer(uuid)
-        # Log the raw payload once per refresh at DEBUG so the exact cloud field
-        # names can be confirmed without guessing.
-        _LOGGER.debug("Prusa Connect raw printer payload: %s", printer)
-        self.printer_data.printer_info = printer
-
-        # The cloud payload nests live values under sub-objects. Confirmed
-        # shape (firmware 6.x via Connect):
-        #   top-level: state, axis_x/y/z, flow, speed, printer_state, ...
-        #   "temp":    {temp_nozzle, temp_bed, target_nozzle, target_bed}
-        #   "filament":{material}
-        #   "telemetry"/"printer": present on some firmwares
-        # Flatten all of these into one dict so the normalizing properties on
-        # PrusaConnectData find them regardless of nesting.
-        merged: dict[str, Any] = dict(printer)
-        for sub_key in ("telemetry", "printer", "temp"):
-            sub = printer.get(sub_key)
-            if isinstance(sub, dict):
-                merged.update(sub)
-        self.printer_data.printer_status = merged
-        self.printer_data.status = merged
-
-        # Job info may be inline on the printer payload or via the jobs endpoint.
-        job = (
-            printer.get("job_info")
-            or printer.get("job")
-            or merged.get("job_info")
-            or merged.get("job")
+    async def _fetch(self) -> PrinterData:
+        old = self.data or PrinterData()
+        data = PrinterData(
+            queue=old.queue,
+            queue_total=old.queue_total,
+            history=old.history,
+            cameras=old.cameras,
+            supported_commands=old.supported_commands,
+            job_detail=old.job_detail,
+            printer_type=old.printer_type,
         )
-        if not job:
-            try:
-                jobs = await client.get_jobs(uuid)
-                job = jobs[0] if jobs else None
-            except PrusaConnectError as err:
-                _LOGGER.debug("Failed to get jobs for %s: %s", uuid, err)
-                job = None
+        printer = await self.client.get_printer(self.uuid)
+        _LOGGER.debug("Printer %s payload: %s", self.uuid, printer)
+        data.printer = printer
+        job = printer.get("job_info")
+        data.job = job if isinstance(job, dict) and job else None
+        data.printer_type = self._printer_types.get(str(printer.get("printer_type")), {})
 
-        self.printer_data.job = job
-        self.printer_data.job_file = (job or {}).get("file", {}) if job else {}
+        if data.job_id != old.job_id:
+            self.force_refresh("queue", "history", "job_detail")
+        if old.printer and data.state != old.state:
+            self.force_refresh("queue", "history", "commands")
+
+        optional = (
+            ("commands", COMMANDS_REFRESH, self._update_commands),
+            ("queue", QUEUE_REFRESH, self._update_queue),
+            ("history", HISTORY_REFRESH, self._update_history),
+            ("cameras", CAMERAS_REFRESH, self._update_cameras),
+        )
+        for key, every, func in optional:
+            if self._due(key, every):
+                try:
+                    await func(data)
+                except PrusaConnectAuthError:
+                    raise
+                except PrusaConnectError as err:
+                    _LOGGER.debug("Updating %s for %s failed: %s", key, self.uuid, err)
+                    self._last.pop(key, None)
+
+        if data.has_job and data.job_id is not None:
+            if self._due("job_detail", JOB_DETAIL_REFRESH):
+                try:
+                    data.job_detail = await self.client.get_job(self.uuid, data.job_id)
+                except PrusaConnectAuthError:
+                    raise
+                except PrusaConnectError as err:
+                    _LOGGER.debug("Job detail for %s failed: %s", self.uuid, err)
+        else:
+            data.job_detail = None
+        return data
+
+    async def _update_commands(self, data: PrinterData) -> None:
+        commands = await self.client.get_supported_commands(self.uuid)
+        data.supported_commands = {
+            str(c.get("command")): c for c in commands if c.get("command")
+        }
+
+    async def _update_queue(self, data: PrinterData) -> None:
+        data.queue, data.queue_total = await self.client.get_queue(self.uuid)
+
+    async def _update_history(self, data: PrinterData) -> None:
+        data.history = await self.client.get_history(self.uuid)
+
+    async def _update_cameras(self, data: PrinterData) -> None:
+        data.cameras = await self.client.get_cameras(self.uuid)
+
+    # -- actions ----------------------------------------------------------------
+
+    def _validate(self, command: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        definition = self.data.supported_commands.get(command) if self.data else None
+        if not self.data or not self.data.supported_commands or definition is None:
+            if self.data and self.data.supported_commands and definition is None:
+                raise HomeAssistantError(
+                    f"The printer does not support the command {command}. Supported: "
+                    + ", ".join(sorted(self.data.supported_commands))
+                )
+            return kwargs
+        args = [a for a in definition.get("args") or [] if isinstance(a, dict) and a.get("name")]
+        if not args:
+            return kwargs
+        names = {a["name"] for a in args}
+        missing = [
+            a["name"]
+            for a in args
+            if a.get("required") and a.get("input", True) and a["name"] not in kwargs
+        ]
+        if missing:
+            raise HomeAssistantError(
+                f"{command} requires the argument(s): {', '.join(missing)}"
+            )
+        return {k: v for k, v in kwargs.items() if k in names} if names else kwargs
+
+    async def async_command(self, command: str, kwargs: dict[str, Any] | None = None) -> Any:
+        kwargs = self._validate(command, dict(kwargs or {}))
+        try:
+            result = await self.client.send_command(self.uuid, command, kwargs)
+        except PrusaConnectError as err:
+            self._raise(err)
+        self.force_refresh("queue", "commands")
+        await self.async_refresh()
+        return result
+
+    async def async_queue(self, action: str, **kwargs: Any) -> None:
+        try:
+            if action == "add":
+                await self.client.queue_add(self.uuid, **kwargs)
+            elif action == "remove":
+                await self.client.queue_remove(self.uuid, kwargs["job_id"])
+            elif action == "move":
+                await self.client.queue_move(self.uuid, kwargs["job_id"], kwargs["position"])
+            elif action == "clear":
+                await self.client.queue_clear(self.uuid)
+            elif action == "retry":
+                await self.client.queue_retry(self.uuid, kwargs["job_id"])
+        except PrusaConnectError as err:
+            self._raise(err)
+        self.force_refresh("queue")
+        await self.async_refresh()
+
+    async def async_print_file(self, path: str) -> None:
+        """Print a file from printer storage now (as the Connect web app does)."""
+        await self.async_queue("add", path=path, position=0, set_ready=True)
+
+    async def async_get_preview(self) -> bytes | None:
+        url = self.data.preview_url if self.data else None
+        if not url:
+            return None
+        image, _ = await self.client.get_bytes(url)
+        return image
+
+    async def async_get_snapshot(self, url: str) -> bytes | None:
+        image, _ = await self.client.get_bytes(url)
+        return image
+
+    async def async_list_files(self, path: str | None = None) -> dict[str, Any]:
+        try:
+            storages = await self.client.get_storages(self.uuid)
+            files = await self.client.get_files(self.uuid, path)
+        except PrusaConnectError as err:
+            self._raise(err)
+        return {
+            "storages": [
+                {
+                    "name": s.get("name"),
+                    "path": s.get("mountpoint") or s.get("path"),
+                    "type": s.get("type"),
+                    "read_only": s.get("read_only"),
+                    "free_space": s.get("free_space"),
+                }
+                for s in storages
+            ],
+            "path": path,
+            "files": [_file_entry(f) for f in files],
+        }
+
+    # -- firmware update ------------------------------------------------------
+
+    @callback
+    def _firmware_state(self, phase: str | None, progress: float | None = None) -> None:
+        self.firmware_phase, self.firmware_progress = phase, progress
+        self._firmware_since = time.monotonic()
+        self.async_update_listeners()
+
+    def firmware_in_progress(self) -> bool:
+        """Transfer running, or flashing until the new version shows up."""
+        if self.firmware_phase == "install":
+            done = _fw_base(self.data.firmware_installed) == _fw_base(self.firmware_target)
+            if done or time.monotonic() - self._firmware_since > FIRMWARE_INSTALL_TIMEOUT:
+                self.firmware_phase = self.firmware_progress = None
+        return self.firmware_phase is not None
+
+    async def async_install_firmware(self, version: str | None = None) -> None:
+        """Send the firmware to the printer and flash it, like the Connect web app."""
+        data = self.data
+        target = version or data.firmware_latest
+        if not target:
+            raise HomeAssistantError("Prusa Connect does not report a firmware version to install")
+        if not data.firmware_update_allowed:
+            raise HomeAssistantError(
+                "Prusa Connect does not offer remote firmware updates for this printer"
+            )
+        if not data.is_online:
+            raise HomeAssistantError("The printer is offline")
+        if self.firmware_phase == "transfer":
+            raise HomeAssistantError("A firmware transfer is already running")
+        self.firmware_target = target
+        self._firmware_state("transfer", 0)
+        try:
+            firmware = await self.client.get_printer_firmware(self.uuid, version=target)
+            if not firmware or not firmware.get("hash"):
+                raise HomeAssistantError(
+                    f"Prusa Connect has no firmware file {target} for this printer"
+                )
+            if not firmware.get("path"):
+                if not firmware.get("transferring") and not firmware.get("planned"):
+                    storages = await self.client.get_storages(self.uuid)
+                    destination = firmware_destination(
+                        storages, firmware.get("name") or firmware.get("display_name")
+                    )
+                    if not destination:
+                        raise HomeAssistantError(
+                            "The printer has no writable storage (USB drive) for the firmware"
+                        )
+                    await self.client.download_to_printer(
+                        self.uuid, firmware.get("team_id"), firmware["hash"], destination
+                    )
+                firmware = await self._wait_for_firmware_transfer(firmware)
+            await self.async_refresh()
+            if self.data.supported_commands and not self.data.command_available("FLASH"):
+                raise HomeAssistantError(
+                    "The firmware was transferred to the printer. It can be installed "
+                    "once the printer is idle (IDLE, READY, FINISHED or STOPPED)."
+                )
+            await self.client.send_command(self.uuid, "FLASH", {"path": firmware["path"]})
+        except PrusaConnectError as err:
+            self._firmware_state(None)
+            self._raise(err)
+        except BaseException:
+            self._firmware_state(None)
+            raise
+        self._firmware_state("install")
+
+    async def _wait_for_firmware_transfer(self, firmware: dict[str, Any]) -> dict[str, Any]:
+        start = last_activity = time.monotonic()
+        while time.monotonic() - start < FIRMWARE_TRANSFER_TIMEOUT:
+            await asyncio.sleep(FIRMWARE_POLL_SECONDS)
+            current = await self.client.get_printer_firmware(
+                self.uuid, file_hash=firmware["hash"], team_id=firmware.get("team_id")
+            ) or {}
+            if current.get("path"):
+                self._firmware_state("transfer", 100)
+                return current
+            planned = current.get("planned") or {}
+            if isinstance(planned, dict) and (planned.get("abort_reason") or planned.get("rejected")):
+                reason = planned.get("abort_reason") or "rejected"
+                raise HomeAssistantError(f"The printer aborted the firmware transfer ({reason})")
+            transferring = current.get("transferring")
+            if isinstance(transferring, dict) or planned:
+                last_activity = time.monotonic()
+                progress = _num((transferring or {}).get("progress")) if transferring else 0
+                self._firmware_state("transfer", max(0.0, min(100.0, progress or 0.0)))
+            elif time.monotonic() - last_activity > 120:
+                raise HomeAssistantError("The printer did not start the firmware transfer")
+        raise HomeAssistantError("The firmware transfer to the printer timed out")
+
+    def unload_kwargs(self) -> dict[str, Any]:
+        material = (self.data.material or "PLA").upper() if self.data else "PLA"
+        nozzle, bed = MATERIAL_TEMPERATURES.get(material, (230, 0))
+        return {"filament": material, "nozzle_temperature": nozzle, "bed_temperature": bed}
+
+
+def _fw_base(version: str | None) -> str | None:
+    return str(version).split("+")[0].strip() if version else None
+
+
+_STORAGE_ORDER = {"USB": 0, "SD_CARD": 1}
+
+
+def firmware_destination(storages: list[dict[str, Any]], name: str | None) -> str | None:
+    """Where the web app puts firmware: first writable storage, USB preferred."""
+    if not name:
+        return None
+    usable = [
+        s for s in storages
+        if not s.get("read_only") and not s.get("corrupted") and s.get("mountpoint")
+    ]
+    if not usable:
+        return None
+    usable.sort(key=lambda s: _STORAGE_ORDER.get(str(s.get("type") or ""), 2))
+    return f"{str(usable[0]['mountpoint']).rstrip('/')}/{name.lstrip('/')}"
+
+
+def _file_entry(item: dict[str, Any]) -> dict[str, Any]:
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    return {
+        "name": item.get("display_name") or item.get("name"),
+        "path": item.get("path") or item.get("display_path"),
+        "type": item.get("type"),
+        "size": item.get("size"),
+        "m_timestamp": item.get("m_timestamp"),
+        "preview_url": item.get("preview_url"),
+        "material": meta.get("filament_type"),
+        "estimated_print_time": meta.get("estimated_print_time"),
+        "layer_height": meta.get("layer_height"),
+        "printer_model": meta.get("printer_model"),
+    }
+
+
+class LocalPrinterCoordinator(PrinterCoordinator):
+    """Polls a printer over the local PrusaLink API."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client: PrusaLinkClient,
+        printer_id: str,
+        interval: int,
+    ) -> None:
+        super().__init__(hass, entry, printer_id, interval)
+        self.client = client
+        self.data = PrinterData(is_local=True)
+        self._info: dict[str, Any] = {}
+
+    @property
+    def is_local(self) -> bool:
+        return True
+
+    @property
+    def configuration_url(self) -> str:
+        return self.client.host
+
+    async def _async_update_data(self) -> PrinterData:
+        try:
+            if not self._info:
+                try:
+                    self._info = await self.client.validate()
+                except PrusaConnectAuthError:
+                    raise
+                except PrusaConnectError:
+                    self._info = {}
+            status = await self.client.get_status()
+            job = None
+            if status.get("job"):
+                job = await self.client.get_job()
+        except PrusaConnectAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except PrusaConnectError as err:
+            raise UpdateFailed(str(err)) from err
+
+        printer_status = status.get("printer") or {}
+        printer: dict[str, Any] = {
+            "name": self._info.get("name") or self._info.get("hostname"),
+            "printer_type_name": self._info.get("printer_type") or self._info.get("text"),
+            "firmware": self._info.get("firmware") or (self._info.get("server")),
+            "sn": self._info.get("serial"),
+            "nozzle_diameter": self._info.get("nozzle_diameter"),
+            "state": printer_status.get("state"),
+            "temp": {
+                "temp_nozzle": printer_status.get("temp_nozzle"),
+                "target_nozzle": printer_status.get("target_nozzle"),
+                "temp_bed": printer_status.get("temp_bed"),
+                "target_bed": printer_status.get("target_bed"),
+            },
+            "axis_z": printer_status.get("axis_z"),
+            "speed": printer_status.get("speed"),
+            "flow": printer_status.get("flow"),
+            "fan_hotend": printer_status.get("fan_hotend"),
+            "fan_print": printer_status.get("fan_print"),
+            "filament": {"material": printer_status.get("material")},
+        }
+        job_info = None
+        if job:
+            file = job.get("file") or {}
+            job_info = {
+                "id": job.get("id"),
+                "state": job.get("state"),
+                "progress": job.get("progress"),
+                "time_remaining": job.get("time_remaining"),
+                "time_printing": job.get("time_printing"),
+                "display_name": file.get("display_name") or file.get("name"),
+                "path": f"{file.get('path', '')}/{file.get('name', '')}",
+                "file": file,
+            }
+        return PrinterData(printer=printer, job=job_info, is_local=True)
+
+    async def async_command(self, command: str, kwargs: dict[str, Any] | None = None) -> Any:
+        job_id = self.data.job_id if self.data else None
+        try:
+            if command in ("PAUSE_PRINT", "RESUME_PRINT", "STOP_PRINT"):
+                if job_id is None:
+                    raise HomeAssistantError("There is no active print job")
+                if command == "PAUSE_PRINT":
+                    await self.client.pause_job(job_id)
+                elif command == "RESUME_PRINT":
+                    await self.client.resume_job(job_id)
+                else:
+                    await self.client.stop_job(job_id)
+            else:
+                raise HomeAssistantError(
+                    f"{command} is only available through Prusa Connect (cloud connection)"
+                )
+        except PrusaConnectError as err:
+            self._raise(err)
+        await self.async_refresh()
+        return None
+
+    async def async_get_preview(self) -> bytes | None:
+        url = self.data.preview_url if self.data else None
+        return await self.client.get_bytes(url) if url else None
+
+    async def async_get_snapshot(self, url: str) -> bytes | None:
+        return await self.client.get_bytes("/api/v1/cameras/snap")
+
+    async def async_print_file(self, path: str) -> None:
+        try:
+            await self.client.start_print(path)
+        except PrusaConnectError as err:
+            self._raise(err)
+        await self.async_refresh()
+
+    async def async_list_files(self, path: str | None = None) -> dict[str, Any]:
+        try:
+            storages = await self.client.get_storages()
+            storage_list = [
+                {
+                    "name": s.get("name"),
+                    "path": s.get("path"),
+                    "type": s.get("type"),
+                    "read_only": s.get("read_only"),
+                    "free_space": s.get("free_space"),
+                }
+                for s in storages
+                if s.get("available", True)
+            ]
+            target = path or (storage_list[0]["path"] if storage_list else "/usb")
+            folder = await self.client.get_folder(target) or {}
+        except PrusaConnectError as err:
+            self._raise(err)
+        files = []
+        for child in folder.get("children") or []:
+            refs = child.get("refs") or {}
+            files.append(
+                {
+                    "name": child.get("display_name") or child.get("name"),
+                    "path": f"{target.rstrip('/')}/{child.get('name')}",
+                    "type": "FOLDER" if child.get("type") == "FOLDER" else "PRINT_FILE",
+                    "size": child.get("size"),
+                    "m_timestamp": child.get("m_timestamp"),
+                    "preview_url": refs.get("thumbnail") or refs.get("icon"),
+                }
+            )
+        return {"storages": storage_list, "path": target, "files": files}

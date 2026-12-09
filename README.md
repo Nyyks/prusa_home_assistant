@@ -4,117 +4,239 @@
 [![GitHub Release](https://img.shields.io/github/v/release/npolanosky/prusa_home_assistant)](https://github.com/npolanosky/prusa_home_assistant/releases)
 [![License: MIT](https://img.shields.io/github/license/npolanosky/prusa_home_assistant)](LICENSE)
 
-A Home Assistant custom integration for Prusa 3D printers via **PrusaLink** (local network) or **Prusa Connect** (cloud API).
-
-Includes a custom Lovelace card with an SVG printer visualization, live temperatures, print progress, and status.
-
-![Prusa Connect Card](https://img.shields.io/badge/Custom_Card-Included-brightgreen)
+Control your Prusa 3D printers from Home Assistant through **Prusa Connect** (cloud, your Prusa account)
+or **PrusaLink** (local network). It comes with a Lovelace card that works as a full printer control panel.
 
 ## Features
 
-- 🔌 **Dual connection modes**
-  - **Local (PrusaLink)** — connect directly to your printer's IP with its API key
-  - **Cloud (Prusa Connect)** — connect via connect.prusa3d.com with your per-printer API key and printer UUID
-- 🖥️ **UI Configuration** — set up entirely through the Home Assistant UI, no YAML needed
-- 🎨 **Custom Lovelace Card** — visual SVG printer card showing temperatures, print progress, material, speed, z-height, and status
-- 📊 **12 Sensors** — nozzle/bed temps & targets, print progress, material, project name, z-height, print speed, time remaining, time printing
-- 📷 **Camera** — stream from your printer's camera (if configured)
-- 🔄 **Options Flow** — edit API key, host, UUID, printer name, and polling interval after setup without removing the integration
-- 💾 **Save on failure** — integration saves even if the initial connection fails, so you can troubleshoot via the options menu
+- **One login for all printers.** Sign in with your Prusa account (two-factor authentication supported) and every printer becomes a device.
+- **Live status.** State, temperatures, progress, remaining time, finish time, material, Z height, speed, flow, fans, chamber (CORE One), firmware.
+- **Job control.** Pause, resume, stop, set ready / cancel ready, and answer printer dialogs such as filament runout.
+- **Remote control.** Set nozzle, bed and chamber temperatures; print speed and flow; chamber light; jog X/Y/Z; home; extrude and retract; unload filament; motors off.
+- **Print queue.** Add (optionally scheduled), reorder, remove, retry and clear jobs.
+- **Files.** Browse the printer's storage and start a print, or add a file to the queue.
+- **Cameras.** Every camera registered in Prusa Connect, plus the print preview (G-code thumbnail). Snapshots are
+  rotated like in Prusa Connect.
+- **Camera settings** for Prusa cameras (Buddy3D camera), the same ones the Connect web app offers: day/night (IR)
+  mode, light, snapshot interval, video quality, continuous timelapse, stream (off / RTSP / WebRTC), speaker volume,
+  image rotation, restart, take a snapshot. Wi-Fi signal, SD card, chip temperature.
+- **Live view.** In the card, a *Live* button plays the camera in real time over WebRTC, like the Connect web app
+  (works from anywhere, no port forwarding). Cameras with an RTSP or other stream play through Home Assistant.
+- **Firmware updates.** An update entity per printer: an outdated firmware shows up under *Settings → Updates*, and
+  *Install* sends the new firmware to the printer and flashes it, like *Update firmware* in Prusa Connect.
+- **Cancel object.** Cancel single objects of a running print.
+- **History.** The last finished jobs and their results.
+- **Lovelace card.** All of the above in one card, with a visual editor.
+
+The only Prusa Connect feature that is not included is uploading files ("send to Connect").
 
 ## Installation
 
-### HACS (Recommended)
+### HACS (recommended)
 
-1. Open HACS in Home Assistant
-2. Click the three-dot menu → **Custom repositories**
-3. Add `https://github.com/npolanosky/prusa_home_assistant` as an **Integration**
-4. Search for **"Prusa Connect"** and install
-5. Restart Home Assistant
-6. Go to **Settings → Devices & Services → + Add Integration → Prusa Connect**
+1. HACS → ⋮ → **Custom repositories** → add `https://github.com/npolanosky/prusa_home_assistant` as **Integration**.
+2. Install **Prusa Connect** and restart Home Assistant.
+3. **Settings → Devices & services → Add integration → Prusa Connect**.
 
 ### Manual
 
-1. Copy the `custom_components/prusa_connect` folder to your `config/custom_components/` directory
-2. Restart Home Assistant
-3. Go to **Settings → Devices & Services → + Add Integration → Prusa Connect**
+Copy `custom_components/prusa_connect` to `config/custom_components/`, restart, then add the integration.
 
 ## Setup
 
-### Local Connection (PrusaLink)
+You choose one of three options:
 
-1. Choose **"Local (PrusaLink)"** in the setup flow
-2. Enter your printer's IP address (e.g., `192.168.1.100`)
-3. Enter the API key from your printer's web interface → Settings → API Key
-4. Optionally give it a friendly name
+### Prusa account (recommended)
 
-### Cloud Connection (Prusa Connect)
+Enter the e-mail address and password of your Prusa account (the account you use on connect.prusa3d.com).
+If two-factor authentication is enabled, you are asked for the 6-digit code next. Then choose the printers to add.
 
-1. Choose **"Cloud (Prusa Connect)"** in the setup flow
-2. Enter your **Prusa Connect API Key** — this is a per-printer key, not an account-wide token
-3. Enter your **Printer UUID** — find it in the browser URL when viewing your printer on connect.prusa3d.com (e.g., `connect.prusa3d.com/printer/`**`abc123-def456`**`/settings`)
-4. Optionally give it a friendly name (auto-detected if left blank)
+**Remember my credentials** (on by default) stores the password in Home Assistant, so the integration can log in
+again by itself if the session ever expires. Without it you will occasionally be asked to log in again.
+2FA accounts always have to confirm a new code in that case.
 
-> **Finding your API Key & UUID:**
-> Go to [connect.prusa3d.com](https://connect.prusa3d.com) → select your printer → **Settings** tab. The API key is listed under the API keys section. The printer UUID is visible in the URL bar.
+### Refresh token (advanced)
 
-### Troubleshooting Connection Issues
+If the login form does not work for your account (for example a Google / Apple sign-in without a password):
 
-- If the connection fails during setup, the integration **saves anyway** on the second submit — you can then fix settings via the integration's **Configure** (options) menu
-- Error details are shown **inline** in the setup form
-- Connection warnings are logged at the WARNING level, visible in the default Home Assistant logs (no debug mode needed)
+1. Log in at <https://connect.prusa3d.com> in your browser.
+2. Open the developer tools (F12) → **Application** (Chrome) / **Storage** (Firefox) → **Local Storage** → `https://connect.prusa3d.com`.
+3. Copy the value of `auth.refresh_token` and paste it into the setup form.
 
-## Custom Card
+The token is rotated automatically from then on. Don't log out of that browser session afterwards; that may revoke the token.
 
-The integration includes a custom Lovelace card that auto-registers. To add it:
+### Local (PrusaLink)
 
-1. Go to your dashboard → three-dot menu → **Edit Dashboard**
-2. Click **+ Add Card**
-3. Search for **"Prusa Connect"**
-4. Configure the entity prefix (e.g., `sensor.prusa_connect` or `sensor.prusa_mini`)
+Enter the printer's IP address and its PrusaLink API key (shown in the printer's network / PrusaLink settings).
+Local mode gives status, pause/resume/stop, files / print, the printer camera and the preview. Remote control,
+queue, history and dialogs need the cloud connection.
 
-If the card doesn't appear automatically, add it as a Lovelace resource manually:
-- URL: `/prusa_connect/prusa-connect-card.js`
-- Type: JavaScript Module
+### Options
 
-### Card Configuration
+**Configure** on the integration lets you change the polling interval (default 30 s) and which printers are added.
+
+### Upgrading from 2.x
+
+The old cloud setup (per-printer API key + UUID) used tokens that Prusa Connect no longer accepts, which is why the integration stopped working.
+After the update, Home Assistant shows **Repair / Re-authenticate** for old cloud entries: log in with your Prusa account once.
+Devices and sensors keep their entity IDs and history. The old *Camera* entity of a cloud printer is replaced by one camera entity per Prusa Connect camera; you can delete the old one. Local (PrusaLink) entries keep working without changes.
+
+## Entities (per printer)
+
+| Platform | Entities |
+|---|---|
+| Sensor | Status, Nozzle / Bed temperature and target, Chamber temperature, Progress, Job, Time remaining, Time printing, Print finishes, Print started, Material, Z height, Print speed, Flow, Queue (jobs as attribute), Last job (history as attribute), Printer message (dialog text + buttons), Nozzle diameter, Firmware, Hotend / Print fan *(disabled by default)*, IP address *(disabled by default)* |
+| Binary sensor | Online, Printing, Attention required, Ready for next print |
+| Button | Pause, Resume, Stop, Set printer ready, Cancel printer ready, Home X/Y, Home Z, Unload filament, Disable steppers |
+| Number | Nozzle target, Bed target, Speed, Flow factor, Chamber target, Chamber light |
+| Camera | One per Prusa Connect camera, Print preview |
+| Update | Firmware (installed / latest version, install) |
+
+Every Prusa Connect camera also gets its own device (linked to the printer) with *Image rotation*. Prusa cameras that
+Prusa Connect can configure remotely (Buddy3D camera) add, depending on what the camera supports:
+
+| Platform | Camera entities |
+|---|---|
+| Select | Day/night mode (Auto / Day / Night (IR)), Video quality (SD / HD / Full HD), Stream (Off / RTSP / WebRTC), Image rotation |
+| Switch | Light, Continuous timelapse (to the camera's SD card) |
+| Number | Snapshot interval, Timelapse interval, Speaker volume |
+| Button | Take snapshot, Restart |
+| Sensor | Wi-Fi signal, SD card free space, Chip temperature, Temperature / Humidity (external sensor) |
+| Binary sensor | Connection (whether Home Assistant reaches the camera; `last_error` attribute) |
+
+The camera settings use the same channel as the Connect web app (the Prusa camera signalling service). The camera has
+to be online; its entities are unavailable while it is not.
+
+**Live view.** The camera runs one stream at a time, chosen with the *Stream* select:
+
+- *WebRTC* – live view in the card, exactly like the Connect web app: the camera and your browser connect directly or
+  through Prusa's relay servers, Home Assistant only passes the connection setup along. Works at home and remotely.
+  Pressing *Live* switches the camera to WebRTC if needed.
+- *RTSP* – the camera serves `rtsp://<camera ip>/live` on your network. The Home Assistant camera entity then streams
+  it (more-info dialog, other cards, the card's *Live* button through Home Assistant's WebRTC / go2rtc), and you can
+  open the URL in VLC. Home Assistant has to reach the camera on the LAN.
+
+(3.1.0 had an *RTSP stream* switch; it is replaced by the *Stream* select and removed automatically.)
+
+Buttons and numbers are only available when the printer accepts the command in its current state
+(for example, homing is unavailable while printing). Prusa Connect reports the supported commands for each printer.
+
+### Firmware updates
+
+The *Firmware* update entity compares the installed firmware with the latest one Prusa Connect knows for the printer
+and links the release notes. *Install* works like Prusa Connect's *Update firmware*: the firmware file is copied to the
+printer's USB drive (progress is shown), then the printer is told to flash it and restarts. Flashing is only possible
+while the printer is idle (IDLE, READY, FINISHED or STOPPED); if it is busy, the file stays on the USB drive and you can
+press *Install* again later. *Install* is offered only for printers for which Prusa Connect allows remote updates.
+
+## Actions
+
+All actions take the printer's `device_id`.
+
+| Action | Fields | |
+|---|---|---|
+| `prusa_connect.move` | `x`, `y`, `z` (relative mm), `feedrate` | Jog axes |
+| `prusa_connect.home` | `axis` (`XYZ`, `XY`, `Z`) | Home axes |
+| `prusa_connect.extrude` | `length` (mm, negative = retract), `feedrate` | Needs a hot nozzle |
+| `prusa_connect.print_file` | `path` | Start a file from the printer storage now |
+| `prusa_connect.list_files` | `path` (optional) | Returns storages and files (response) |
+| `prusa_connect.queue_add` | `path`, `position` (-1 = last, 0 = next), `set_ready`, `start_at` | Add a job |
+| `prusa_connect.queue_move` | `job_id`, `position` | Reorder |
+| `prusa_connect.queue_remove` / `queue_retry` | `job_id` | |
+| `prusa_connect.queue_clear` | | |
+| `prusa_connect.cancel_object` | `object_id` | IDs are in the `cancelable_objects` attribute of the Job sensor |
+| `prusa_connect.dialog_action` | `button` | Answer the dialog shown on the printer (see the Printer message sensor) |
+| `prusa_connect.send_command` | `command`, `kwargs` | Any Prusa Connect command (advanced; returns the result) |
+
+```yaml
+action: prusa_connect.queue_add
+data:
+  device_id: 0123456789abcdef
+  path: /usb/benchy.bgcode
+  start_at: "2026-12-24 07:00:00"
+```
+
+## Lovelace card
+
+The card is loaded automatically. Edit a dashboard → **Add card** → **Prusa Connect printer**, then pick the printer.
 
 ```yaml
 type: custom:prusa-connect-card
-entity_prefix: sensor.prusa_connect
-name: Prusa Mini
+device_id: 0123456789abcdef        # required (the editor fills it in)
+name: Workshop MK4                 # optional title
+camera: camera.workshop_mk4_cam    # optional, default: the printer's first camera
+camera_refresh: 10                 # seconds between snapshots
+show_camera: true
+tabs: [control, queue, files, history, objects, camera]
+default_tab: control
 ```
 
-## Sensors
+What the card shows:
 
-| Sensor | Description |
-|--------|-------------|
-| Status | Printer state (Idle, Printing, Paused, etc.) |
-| Nozzle Temperature | Current nozzle temperature (°C) |
-| Bed Temperature | Current bed temperature (°C) |
-| Nozzle Target | Target nozzle temperature (°C) |
-| Bed Target | Target bed temperature (°C) |
-| Progress | Print progress (%) |
-| Material | Currently loaded filament type |
-| Project Name | Current print file name |
-| Z Height | Current Z axis position (mm) |
-| Print Speed | Current print speed (%) |
-| Time Remaining | Estimated time remaining |
-| Time Printing | Elapsed print time |
+- **Header:** status, model, material, online state. A banner shows printer dialogs with their buttons, another one
+  a new firmware (with *Install* and the transfer progress).
+- **Camera / preview:** snapshots refresh automatically; switch between cameras and the print preview. Tap to open the
+  camera. *Live* plays the camera in real time. Below a Prusa camera: Auto / Day / Night mode and light.
+- **Camera tab:** all settings of the camera on screen – mode, light, timelapse, quality, stream (with the RTSP URL),
+  rotation, snapshot / timelapse interval, volume, take snapshot, restart, Wi-Fi / SD / temperature – and the reason
+  when the camera cannot be reached.
+- **Job:** name, progress, remaining time, finish time, elapsed time; Pause / Resume / Stop / Set ready.
+- **Control tab:** temperatures with material presets and cool-down, speed / flow / chamber light sliders,
+  X/Y/Z jog pad with step sizes, home, extrude / retract, unload filament, motors off.
+- **Queue tab:** reorder, remove, retry, clear.
+- **Files tab:** browse storages and folders, print now or add to the queue.
+- **History tab:** recent finished prints.
+- **Objects tab:** cancel single objects of the running print (only while printing).
+
+A complete dashboard (card, overview tiles, temperature graph) is in [`examples/dashboard.yaml`](examples/dashboard.yaml),
+and example automations (print finished, attention needed, start the queue in the morning, new firmware,
+night mode with the room light) are in
+[`examples/automations.yaml`](examples/automations.yaml).
+
+If the card does not show up (for example with a strict reverse proxy), add it as a dashboard resource:
+URL `/prusa_connect/prusa-connect-card.js`, type *JavaScript module*.
+
+## Troubleshooting
+
+- **Diagnostics:** Settings → Devices & services → Prusa Connect → ⋮ → *Download diagnostics*. This contains the raw
+  Prusa Connect data with tokens, password, serial numbers and network details removed. Please attach it to issues.
+- **Debug log:**
+  ```yaml
+  logger:
+    logs:
+      custom_components.prusa_connect: debug
+  ```
+- **No camera settings:** only Prusa cameras that the Connect web app can configure get them (Prusa Connect →
+  Cameras shows the settings panel for them). Other cameras (for example a phone or third-party firmware) only get the
+  snapshot and the image rotation. Diagnostics list the camera's features, connection state and last error.
+- **"Re-authenticate" keeps appearing:** the stored session was revoked (password change, logout everywhere, …).
+  Log in again; enable *Remember my credentials* to let the integration recover by itself.
 
 ## Compatibility
 
-- **Home Assistant** 2024.1.0+
-- **Printers**: Prusa Mini, MK3S+, MK4, XL — any printer with PrusaLink or Prusa Connect support
-- **HACS** compatible
+- Home Assistant 2025.1 or newer
+- Printers connected to Prusa Connect: MK4 / MK4S, MK3.9, CORE One, XL, MINI / MINI+, MK3.5 (and MK3S+ with Prusa Link).
+  The commands each printer accepts come from Prusa Connect.
+
+## Development
+
+The tests run against a local mock of Prusa Account / Prusa Connect / PrusaLink (`tests/mock_prusa.py`).
+Run them on Linux or WSL (Home Assistant does not run on native Windows):
+
+```bash
+python -m venv venv && . venv/bin/activate
+pip install pytest-homeassistant-custom-component PyTurboJPEG home-assistant-frontend
+pytest
+```
 
 ## Acknowledgments & Disclosure
 
-This project is a fork of [prusa_mini_home_assistant](https://github.com/sq3tle/prusa_mini_home_assistant) by [@sq3tle](https://github.com/sq3tle), licensed under MIT. The custom Lovelace card design was inspired by [ha-bambulab](https://github.com/greghesp/ha-bambulab) by [@greghesp](https://github.com/greghesp).
+This project is a fork of [prusa_mini_home_assistant](https://github.com/sq3tle/prusa_mini_home_assistant) by [@sq3tle](https://github.com/sq3tle), licensed under MIT.
 
-API endpoint patterns and authentication methods were documented by referencing [PrusaSlicer](https://github.com/prusa3d/PrusaSlicer) (AGPL-3.0) and [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (AGPL-3.0). No source code was copied from either project; only publicly available API interface details (URLs, header names, endpoint paths) were used.
+The cloud API is the one used by the Prusa Connect web application. Only publicly observable interface details
+(URLs, request and response formats) were used. This is not an official Prusa Research product.
 
-**This integration was developed with the assistance of LLM tools (Anthropic Claude).** All code was reviewed and tested by the maintainer.
+**This integration was developed with the assistance of LLM tools (Anthropic Claude).**
 
 ## License
 

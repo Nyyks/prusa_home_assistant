@@ -147,6 +147,11 @@ def pb_decode(schema: Schema, data: bytes) -> dict[str, Any]:
 # Enum values (protobuf enums of the camera protocol).
 ENABLE, DISABLE = 1, 2
 CAMERA_MODES = {"auto": 1, "day": 2, "night": 3}
+# Pan & tilt (cameras with the RotationX/RotationZ features): direction enum and the
+# step sizes the Connect web app offers (degrees; the camera takes whole degrees).
+PAN_TILT_DIRECTIONS = {"left": 1, "right": 2, "up": 3, "down": 4}
+PAN_TILT_STEPS = (1, 5, 10, 15, 20, 25, 30, 45, 60, 75, 90)
+PAN_TILT_DEFAULT_STEP = 30
 VIDEO_QUALITIES = {"sd": 1, "hd": 2, "fhd": 3}
 RTSP_ON, RTSP_OFF = 2, 3
 WEBRTC_ON, WEBRTC_OFF = 1, 2
@@ -655,6 +660,7 @@ class CameraController:
         self._status_event = asyncio.Event()
         self._webrtc_handler: Callable[[dict[str, Any]], None] | None = None
         self._entry_id: str | None = None
+        self.pan_tilt_step = PAN_TILT_DEFAULT_STEP
 
     # -- public state -------------------------------------------------------
 
@@ -1122,6 +1128,21 @@ class CameraController:
     async def async_set_timelapse_interval(self, seconds: int) -> None:
         await self._configure(system={}, timelapse_interval=int(seconds))
         self._optimistic({"timelapse": {"interval": int(seconds)}})
+
+    @property
+    def has_pan_tilt(self) -> bool:
+        return self.has("RotationX") or self.has("RotationZ")
+
+    def set_pan_tilt_step(self, degrees: int) -> None:
+        self.pan_tilt_step = int(degrees)
+        self._notify()
+
+    async def async_move(self, direction: str, degrees: int | None = None) -> None:
+        """Pan (left/right) or tilt (up/down) the camera by ``degrees``."""
+        if direction not in PAN_TILT_DIRECTIONS:
+            raise HomeAssistantError(f"Unknown direction {direction}")
+        angle = int(degrees if degrees is not None else self.pan_tilt_step)
+        await self._control(rotation={"direction": PAN_TILT_DIRECTIONS[direction], "angle": angle})
 
     async def async_set_name(self, name: str) -> None:
         await self._configure(system={"camera_name": name})

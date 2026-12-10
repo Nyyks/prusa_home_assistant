@@ -12,11 +12,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import PrusaConnectError
 from .camera_control import (
     CAMERA_MODES,
+    PAN_TILT_STEPS,
     STREAM_MODES,
     VIDEO_QUALITIES,
     CameraController,
@@ -79,6 +81,8 @@ async def async_setup_entry(
         ]
         if controller.has("RtspStream") or controller.has_webrtc:
             entities.append(PrusaCameraStreamSelect(controller))
+        if controller.has_pan_tilt:
+            entities.append(PrusaCameraPanTiltStepSelect(controller))
         return entities
 
     async_setup_camera_entities(entry, async_add_entities, _camera_selects)
@@ -158,6 +162,35 @@ class PrusaCameraStreamSelect(PrusaCameraSettingEntity, SelectEntity):
         if option not in STREAM_MODES:
             raise HomeAssistantError(f"Unknown stream mode {option}")
         await self.controller.async_set_stream_mode(option)
+
+
+class PrusaCameraPanTiltStepSelect(PrusaCameraSettingEntity, RestoreEntity, SelectEntity):
+    """How far the pan & tilt buttons move the camera (kept in Home Assistant)."""
+
+    _attr_translation_key = "pan_tilt_step"
+    _attr_icon = "mdi:angle-acute"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options = [str(step) for step in PAN_TILT_STEPS]
+
+    def __init__(self, controller: CameraController) -> None:
+        super().__init__(controller, "pan_tilt_step")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last and last.state in self._attr_options:
+            self.controller.set_pan_tilt_step(int(last.state))
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def current_option(self) -> str | None:
+        return str(self.controller.pan_tilt_step)
+
+    async def async_select_option(self, option: str) -> None:
+        self.controller.set_pan_tilt_step(int(option))
 
 
 class PrusaCameraRotationSelect(CoordinatorEntity[CloudPrinterCoordinator], SelectEntity):

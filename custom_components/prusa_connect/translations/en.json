@@ -251,6 +251,18 @@
       },
       "camera_reboot": {
         "name": "Restart"
+      },
+      "pan_left": {
+        "name": "Pan left"
+      },
+      "pan_right": {
+        "name": "Pan right"
+      },
+      "tilt_up": {
+        "name": "Tilt up"
+      },
+      "tilt_down": {
+        "name": "Tilt down"
       }
     },
     "number": {
@@ -322,6 +334,22 @@
           "off": "Off",
           "rtsp": "RTSP (local network)",
           "webrtc": "WebRTC (live view)"
+        }
+      },
+      "pan_tilt_step": {
+        "name": "Pan & tilt step",
+        "state": {
+          "1": "1°",
+          "5": "5°",
+          "10": "10°",
+          "15": "15°",
+          "20": "20°",
+          "25": "25°",
+          "30": "30°",
+          "45": "45°",
+          "60": "60°",
+          "75": "75°",
+          "90": "90°"
         }
       }
     },

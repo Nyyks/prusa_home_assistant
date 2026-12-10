@@ -147,7 +147,7 @@ ALL_COMMANDS = [
 CAMERA_FEATURE_LIST = (
     "SocketCom,PhotoResolution,UploadInterval,TimelapseEn,TimelapseInterval,GetSnapshot,"
     "LightEn,IrMode,SpeakerVolume,WiFi,FwVer,HwVer,CameraName,MicroSd,CameraReboot,"
-    "McuTemp,VideoQuality,RtspStream,WebRtc"
+    "McuTemp,VideoQuality,RtspStream,WebRtc,RotationX,RotationZ"
 )
 
 

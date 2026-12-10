@@ -205,6 +205,30 @@ async def test_camera_settings(hass: HomeAssistant, mock_prusa: MockPrusa, cloud
     assert ("trigger", {"get_snapshot": 1, "camera_token": "camtoken"}) in mock_prusa.camera_messages
 
 
+async def test_camera_pan_tilt(hass: HomeAssistant, mock_prusa: MockPrusa, cloud) -> None:
+    """Pan & tilt buttons move the camera by the chosen step, like Connect's PAN & TILT pad."""
+    await wait_for(hass, _available(hass, "select", "pan_tilt_step"))
+    await wait_for(hass, _available(hass, "select", "camera_mode"))  # camera connected
+    step = cam_entity(hass, "select", "pan_tilt_step")
+    assert hass.states.get(step).state == "30"
+    assert "90" in hass.states.get(step).attributes["options"]
+
+    await hass.services.async_call("button", "press", {ATTR_ENTITY_ID: cam_entity(hass, "button", "pan_left")}, blocking=True)
+    await wait_for(hass, lambda: len(_configs(mock_prusa)) == 1)
+    assert _configs(mock_prusa)[-1] == {
+        "control": {"rotation": {"direction": 1, "angle": 30}},
+        "system": {},
+        "camera_token": "camtoken",
+    }
+
+    await hass.services.async_call("select", "select_option", {ATTR_ENTITY_ID: step, "option": "5"}, blocking=True)
+    assert hass.states.get(step).state == "5"
+    for key, direction in (("pan_right", 2), ("tilt_up", 3), ("tilt_down", 4)):
+        await hass.services.async_call("button", "press", {ATTR_ENTITY_ID: cam_entity(hass, "button", key)}, blocking=True)
+        await wait_for(hass, lambda d=direction: _configs(mock_prusa)[-1]["control"].get("rotation", {}).get("direction") == d)
+        assert _configs(mock_prusa)[-1]["control"]["rotation"]["angle"] == 5
+
+
 async def test_camera_offline_and_unload(hass: HomeAssistant, mock_prusa: MockPrusa) -> None:
     mock_prusa.camera_online = False
     entry = await setup_entry(hass, cloud_entry(mock_prusa))

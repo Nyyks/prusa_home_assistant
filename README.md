@@ -19,7 +19,7 @@ or **PrusaLink** (local network). It comes with a Lovelace card that works as a 
   rotated like in Prusa Connect.
 - **Camera settings** for Prusa cameras (Buddy3D camera), the same ones the Connect web app offers: day/night (IR)
   mode, light, snapshot interval, video quality, continuous timelapse, stream (off / RTSP / WebRTC), speaker volume,
-  image rotation, restart, take a snapshot. Wi-Fi signal, SD card, chip temperature.
+  image rotation, pan & tilt (cameras that can move), restart, take a snapshot. Wi-Fi signal, SD card, chip temperature.
 - **Live view.** In the card, a *Live* button plays the camera in real time over WebRTC, like the Connect web app
   (works from anywhere, no port forwarding). Cameras with an RTSP or other stream play through Home Assistant.
 - **Firmware updates.** An update entity per printer: an outdated firmware shows up under *Settings → Updates*, and
@@ -97,10 +97,10 @@ Prusa Connect can configure remotely (Buddy3D camera) add, depending on what the
 
 | Platform | Camera entities |
 |---|---|
-| Select | Day/night mode (Auto / Day / Night (IR)), Video quality (SD / HD / Full HD), Stream (Off / RTSP / WebRTC), Image rotation |
+| Select | Day/night mode (Auto / Day / Night (IR)), Video quality (SD / HD / Full HD), Stream (Off / RTSP / WebRTC), Image rotation, Pan & tilt step (1–90°) |
 | Switch | Light, Continuous timelapse (to the camera's SD card) |
 | Number | Snapshot interval, Timelapse interval, Speaker volume |
-| Button | Take snapshot, Restart |
+| Button | Take snapshot, Restart, Pan left / right, Tilt up / down (cameras with pan & tilt) |
 | Sensor | Wi-Fi signal, SD card free space, Chip temperature, Temperature / Humidity (external sensor) |
 | Binary sensor | Connection (whether Home Assistant reaches the camera; `last_error` attribute) |
 
@@ -167,7 +167,7 @@ name: Workshop MK4                 # optional title
 camera: camera.workshop_mk4_cam    # optional, default: the printer's first camera
 camera_refresh: 10                 # seconds between snapshots
 show_camera: true
-camera_position: tab               # tab: camera picture + live view in the Camera tab (default), top: above the status
+camera_position: top               # top: camera above the status (default), tab: picture + live view in the Camera tab
 tabs: [control, queue, files, history, objects, camera]
 default_tab: control
 ```
@@ -177,9 +177,11 @@ What the card shows:
 - **Header:** status, model, material, online state. A banner shows printer dialogs with their buttons, another one
   a new firmware (with *Install* and the transfer progress).
 - **Camera / preview:** snapshots refresh automatically; switch between cameras and the print preview. Tap to open the
-  camera. *Live* plays the camera in real time. Below a Prusa camera: Auto / Day / Night mode and light.
+  camera. *Live* plays the camera in real time. Arrows on the picture pan and tilt a movable camera. Below a Prusa
+  camera: Auto / Day / Night mode and light.
 - **Camera tab:** all settings of the camera on screen – mode, light, timelapse, quality, stream (with the RTSP URL),
-  rotation, snapshot / timelapse interval, volume, take snapshot, restart, Wi-Fi / SD / temperature – and the reason
+  rotation, pan & tilt with step size, snapshot / timelapse interval, volume, take snapshot, restart, Wi-Fi / SD /
+  temperature – and the reason
   when the camera cannot be reached.
 - **Job:** name, progress, remaining time, finish time, elapsed time; Pause / Resume / Stop / Set ready.
 - **Control tab:** temperatures with material presets and cool-down, speed / flow / chamber light sliders,

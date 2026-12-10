@@ -189,6 +189,22 @@ CAMERA_BUTTONS: tuple[CameraButtonDescription, ...] = (
         feature="CameraReboot",
         press_fn=lambda c: c.async_reboot(),
     ),
+    # Pan & tilt: RotationZ turns the camera left/right, RotationX up/down.
+    *(
+        CameraButtonDescription(
+            key=f"{kind}_{direction}",
+            translation_key=f"{kind}_{direction}",
+            icon=icon,
+            feature=feature,
+            press_fn=lambda c, d=direction: c.async_move(d),
+        )
+        for kind, direction, icon, feature in (
+            ("pan", "left", "mdi:pan-left", "RotationZ"),
+            ("pan", "right", "mdi:pan-right", "RotationZ"),
+            ("tilt", "up", "mdi:pan-up", "RotationX"),
+            ("tilt", "down", "mdi:pan-down", "RotationX"),
+        )
+    ),
 )
 
 

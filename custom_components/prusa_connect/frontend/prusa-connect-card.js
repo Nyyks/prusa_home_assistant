@@ -12,12 +12,12 @@
  *   camera: camera.workshop_mk4_buddy3d_cam   # optional, default: first printer camera
  *   camera_refresh: 10                        # seconds between snapshots
  *   show_camera: true
- *   camera_position: tab                      # tab (Camera tab) | top (above the status)
+ *   camera_position: top                      # top (above the status) | tab (in the Camera tab)
  *   tabs: [control, queue, files, history, objects]
  *   default_tab: control
  */
 
-const CARD_VERSION = "4.3.0";
+const CARD_VERSION = "4.4.0";
 const DOMAIN = "prusa_connect";
 
 const TABS = {
@@ -34,8 +34,15 @@ const CAMERA_KEYS = new Set([
   "camera_mode", "video_quality", "stream_mode", "camera_rotation", "camera_light", "timelapse",
   "snapshot_interval", "timelapse_interval", "speaker_volume", "take_snapshot", "camera_reboot",
   "camera_wifi_signal", "camera_sd_free", "camera_mcu_temperature", "camera_temperature",
-  "camera_humidity", "camera_connection",
+  "camera_humidity", "camera_connection", "pan_left", "pan_right", "tilt_up", "tilt_down", "pan_tilt_step",
 ]);
+// Pan & tilt buttons: [translation key, icon, label, overlay position].
+const PAN_TILT = [
+  ["tilt_up", "mdi:chevron-up", "Up", "up"],
+  ["pan_left", "mdi:chevron-left", "Left", "left"],
+  ["pan_right", "mdi:chevron-right", "Right", "right"],
+  ["tilt_down", "mdi:chevron-down", "Down", "down"],
+];
 const SNAPSHOT_INTERVALS = [10, 15, 20, 25, 30, 45, 60, 90];
 const LIVE_TIMEOUT = 25000;
 
@@ -133,7 +140,7 @@ class PrusaConnectCard extends HTMLElement {
     this._config = {
       show_camera: true,
       camera_refresh: 10,
-      camera_position: "tab",
+      camera_position: "top",
       tabs: Object.keys(TABS),
       ...config,
     };
@@ -271,7 +278,7 @@ class PrusaConnectCard extends HTMLElement {
 
   /** True when the camera picture lives in the Camera tab instead of above the status. */
   _camInTab() {
-    if (!this._config.show_camera || this._config.camera_position === "top") return false;
+    if (!this._config.show_camera || this._config.camera_position !== "tab") return false;
     const tabs = Array.isArray(this._config.tabs) ? this._config.tabs : Object.keys(TABS);
     const old = ["control", "queue", "files", "history", "objects"];
     if (!tabs.includes("camera") && !old.every((t) => tabs.includes(t))) return false;
@@ -376,7 +383,10 @@ class PrusaConnectCard extends HTMLElement {
     const stateObj = current ? this._hass.states[current] : null;
     const available = stateObj && stateObj.state !== "unavailable" && stateObj.attributes.entity_picture;
     const liveMode = this._liveMode(current);
-    const sig = `${sources.join(",")}|${current}|${available ? "1" : "0"}|${liveMode}|${this._live ? this._live.camera : ""}`;
+    const ptzEnts = current && current !== this._ents.job_preview ? this._cameraSettings(current) : {};
+    const ptz = PAN_TILT.filter(([key]) => ptzEnts[key]);
+    const ptzOk = ptz.some(([key]) => (this._hass.states[ptzEnts[key]] || {}).state !== "unavailable");
+    const sig = `${sources.join(",")}|${current}|${available ? "1" : "0"}|${liveMode}|${this._live ? this._live.camera : ""}|${ptz.map(([k]) => ptzEnts[k]).join()}|${ptzOk}`;
     if (sig === this._mediaSig) {
       // Preview images only change with the job: follow entity_picture changes.
       if (available && current === this._ents.job_preview) {
@@ -406,6 +416,12 @@ class PrusaConnectCard extends HTMLElement {
         : "";
     if (this._live && this._live.camera !== current) this._stopLive();
     const liveOn = Boolean(this._live);
+    const arrows = ptz
+      .map(
+        ([key, icon, label, pos]) => `<button class="ptz ptz-${pos}" data-action="cam-press" data-entity="${esc(ptzEnts[key])}"
+            title="Move camera ${label.toLowerCase()}" ${ptzOk ? "" : "disabled"}><ha-icon icon="${icon}"></ha-icon></button>`
+      )
+      .join("");
     const rotation = Number((stateObj && stateObj.attributes.rotation) || 0) % 360;
     const liveButton = liveMode
       ? `<button class="chip live-btn ${liveOn ? "on" : ""}" data-action="live" title="${liveOn ? "Stop live view" : "Live view"}">
@@ -414,11 +430,11 @@ class PrusaConnectCard extends HTMLElement {
     media.innerHTML = liveOn
       ? `<div class="media live">
            <video autoplay muted playsinline style="${rotation ? `transform: rotate(${rotation}deg)` : ""}"></video>
-           <span class="live-badge">${this._live.connected ? "LIVE" : "Connecting…"}</span>${chips}${liveButton}
+           <span class="live-badge">${this._live.connected ? "LIVE" : "Connecting…"}</span>${chips}${liveButton}${arrows}
          </div>`
       : available
       ? `<div class="media" data-action="more-info" data-id="${esc(current)}">
-           <img alt="" data-base="" />${chips}${liveButton}
+           <img alt="" data-base="" />${chips}${liveButton}${arrows}
          </div>`
       : `<div class="media empty">
            <ha-icon icon="mdi:camera-off-outline"></ha-icon>
@@ -828,6 +844,16 @@ class PrusaConnectCard extends HTMLElement {
         ${row("Stream", chips("stream_mode", { off: "Off", rtsp: "RTSP", webrtc: "WebRTC" }))}
         ${rtspUrl ? `<div class="cam-row"><span class="label"></span><code class="url">${esc(rtspUrl)}</code></div>` : ""}
         ${row("Rotation", chips("camera_rotation", { 0: "0°", 90: "90°", 180: "180°", 270: "270°" }))}
+        ${row(
+          "Pan & tilt",
+          PAN_TILT.filter(([key]) => ents[key])
+            .map(
+              ([key, icon, label]) => `<button class="btn" data-action="cam-press" data-entity="${esc(ents[key])}" ${ok(key) ? "" : "disabled"}
+                  title="Move camera ${label.toLowerCase()}"><ha-icon icon="${icon}"></ha-icon><span>${label}</span></button>`
+            )
+            .join("")
+        )}
+        ${row("Step", chips("pan_tilt_step", Object.fromEntries((st("pan_tilt_step")?.attributes.options || []).map((o) => [o, `${o}°`]))))}
         ${
           interval
             ? row(
@@ -1463,6 +1489,14 @@ const STYLE = `
   .media .live-btn { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.6); color: #fff; border-color: transparent; }
   .media .live-btn.on { background: var(--error-color, #db4437); color: #fff; }
   .cam-slot { margin: -12px -16px 0; }
+  .media .ptz { position: absolute; width: 36px; height: 36px; border-radius: 50%; padding: 0; display: flex;
+    align-items: center; justify-content: center; background: rgba(0,0,0,.45); color: #fff; border: none; opacity: .75; }
+  .media .ptz:hover { opacity: 1; background: rgba(0,0,0,.7); }
+  .media .ptz ha-icon { --mdc-icon-size: 24px; }
+  .ptz-up { top: 8px; left: 50%; transform: translateX(-50%); }
+  .ptz-down { bottom: 8px; left: 50%; transform: translateX(-50%); }
+  .ptz-left { left: 8px; top: 50%; transform: translateY(-50%); }
+  .ptz-right { right: 8px; top: 50%; transform: translateY(-50%); }
   .cam-slot:empty { display: none; }
   .media.preview img { max-height: 220px; }
   .live-badge { position: absolute; bottom: 8px; left: 8px; background: var(--error-color, #db4437); color: #fff;
@@ -1564,8 +1598,8 @@ const EDITOR_SCHEMA = [
       select: {
         mode: "dropdown",
         options: [
-          { value: "tab", label: "In the Camera tab" },
           { value: "top", label: "Above the status" },
+          { value: "tab", label: "In the Camera tab" },
         ],
       },
     },
@@ -1596,7 +1630,7 @@ const EDITOR_LABELS = {
 
 class PrusaConnectCardEditor extends HTMLElement {
   setConfig(config) {
-    this._config = { show_camera: true, camera_refresh: 10, camera_position: "tab", tabs: Object.keys(TABS), ...config };
+    this._config = { show_camera: true, camera_refresh: 10, camera_position: "top", tabs: Object.keys(TABS), ...config };
     this._render();
   }
 

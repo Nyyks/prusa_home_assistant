@@ -12,11 +12,12 @@
  *   camera: camera.workshop_mk4_buddy3d_cam   # optional, default: first printer camera
  *   camera_refresh: 10                        # seconds between snapshots
  *   show_camera: true
+ *   camera_position: tab                      # tab (Camera tab) | top (above the status)
  *   tabs: [control, queue, files, history, objects]
  *   default_tab: control
  */
 
-const CARD_VERSION = "4.2.0";
+const CARD_VERSION = "4.3.0";
 const DOMAIN = "prusa_connect";
 
 const TABS = {
@@ -109,6 +110,7 @@ class PrusaConnectCard extends HTMLElement {
     this._camera = null;
     this._sig = "";
     this._mediaSig = "";
+    this._previewSig = "";
     this._pendingRender = false;
     this._timer = null;
   }
@@ -131,6 +133,7 @@ class PrusaConnectCard extends HTMLElement {
     this._config = {
       show_camera: true,
       camera_refresh: 10,
+      camera_position: "tab",
       tabs: Object.keys(TABS),
       ...config,
     };
@@ -138,6 +141,7 @@ class PrusaConnectCard extends HTMLElement {
     this._entityKey = null;
     this._sig = "";
     this._mediaSig = "";
+    this._previewSig = "";
     if (this.isConnected) this._startTimer();
     if (this._hass) this._update();
   }
@@ -251,15 +255,53 @@ class PrusaConnectCard extends HTMLElement {
     if (!this.shadowRoot.querySelector("ha-card")) this._skeleton();
     this._resolve();
     this._renderMedia();
+    this._renderPreview();
     this._renderCameraControls();
     const sig = this._signature();
-    if (sig === this._sig) return;
-    if (this._editing()) {
-      this._pendingRender = true;
-      return;
+    if (sig !== this._sig) {
+      if (this._editing()) {
+        this._pendingRender = true;
+      } else {
+        this._sig = sig;
+        this._renderBody();
+      }
     }
-    this._sig = sig;
-    this._renderBody();
+    this._placeMedia();
+  }
+
+  /** True when the camera picture lives in the Camera tab instead of above the status. */
+  _camInTab() {
+    if (!this._config.show_camera || this._config.camera_position === "top") return false;
+    const tabs = Array.isArray(this._config.tabs) ? this._config.tabs : Object.keys(TABS);
+    const old = ["control", "queue", "files", "history", "objects"];
+    if (!tabs.includes("camera") && !old.every((t) => tabs.includes(t))) return false;
+    return (this._cams || []).some((id) => Object.keys(this._cameraSettings(id)).length > 0);
+  }
+
+  /** Put the camera picture where it belongs: the Camera tab, or the top of the card. */
+  _placeMedia() {
+    const media = this._mediaEl;
+    if (!media) return;
+    let target = this.shadowRoot.querySelector("ha-card");
+    let before = this.shadowRoot.getElementById("preview");
+    if (this._camInTab()) {
+      target = this.shadowRoot.querySelector("#body .cam-slot");
+      before = null;
+      if (!target) {
+        // Not on the Camera tab: no hidden live stream, no snapshot polling.
+        if (this._live) this._stopLive();
+        if (media.isConnected) media.remove();
+        this._mediaStale = true;
+        return;
+      }
+    }
+    if (media.parentNode === target) return;
+    target.insertBefore(media, before);
+    const video = media.querySelector("video");
+    const img = media.querySelector("img");
+    if (video) video.play().catch(() => {});
+    else if (img && (this._mediaStale || !img.getAttribute("src"))) this._refreshImage(true);
+    this._mediaStale = false;
   }
 
   _editing() {
@@ -283,10 +325,12 @@ class PrusaConnectCard extends HTMLElement {
       <style>${STYLE}</style>
       <ha-card>
         <div id="media"></div>
+        <div id="preview"></div>
         <div id="camctl"></div>
         <div id="body"></div>
       </ha-card>`;
     const root = this.shadowRoot;
+    this._mediaEl = root.getElementById("media");
     root.addEventListener("click", (ev) => this._onClick(ev));
     root.addEventListener("change", (ev) => this._onChange(ev));
     root.addEventListener(
@@ -306,7 +350,7 @@ class PrusaConnectCard extends HTMLElement {
   _sources() {
     const sources = [...this._cams];
     if (this._config.camera && !sources.includes(this._config.camera)) sources.unshift(this._config.camera);
-    if (this._ents.job_preview) sources.push(this._ents.job_preview);
+    if (this._ents.job_preview && !this._camInTab()) sources.push(this._ents.job_preview);
     return sources.filter((id) => this._hass.states[id]);
   }
 
@@ -320,7 +364,7 @@ class PrusaConnectCard extends HTMLElement {
   }
 
   _renderMedia() {
-    const media = this.shadowRoot.getElementById("media");
+    const media = this._mediaEl;
     if (!media) return;
     if (!this._config.show_camera) {
       media.innerHTML = "";
@@ -424,9 +468,9 @@ class PrusaConnectCard extends HTMLElement {
       if (this._live !== live) return;
       live.stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
       live.connected = true;
-      const video = this.shadowRoot.querySelector("#media video");
+      const video = this._mediaEl && this._mediaEl.querySelector("video");
       if (video) video.srcObject = live.stream;
-      const badge = this.shadowRoot.querySelector("#media .live-badge");
+      const badge = this._mediaEl && this._mediaEl.querySelector(".live-badge");
       if (badge) badge.textContent = "LIVE";
     };
     pc.oniceconnectionstatechange = () => {
@@ -530,10 +574,24 @@ class PrusaConnectCard extends HTMLElement {
     if (this.shadowRoot && this._hass) this._renderMedia();
   }
 
+  /** With the camera in its tab, the top shows the print preview while a job runs. */
+  _renderPreview() {
+    const box = this.shadowRoot.getElementById("preview");
+    if (!box) return;
+    const id = this._ents.job_preview;
+    const st = id && this._hass.states[id];
+    const picture = this._config.show_camera && this._camInTab() && st && st.state !== "unavailable" ? st.attributes.entity_picture : "";
+    if (picture === this._previewSig) return;
+    this._previewSig = picture;
+    box.innerHTML = picture
+      ? `<div class="media preview" data-action="more-info" data-id="${esc(id)}"><img alt="Print preview" src="${esc(picture)}" /></div>`
+      : "";
+  }
+
   _renderCameraControls() {
     const box = this.shadowRoot.getElementById("camctl");
     if (!box) return;
-    const current = this._config.show_camera ? this._currentSource() : null;
+    const current = this._config.show_camera && !this._camInTab() ? this._currentSource() : null;
     const ents = current && current !== this._ents.job_preview ? this._cameraSettings(current) : {};
     const mode = ents.camera_mode && this._hass.states[ents.camera_mode];
     const light = ents.camera_light && this._hass.states[ents.camera_light];
@@ -575,7 +633,8 @@ class PrusaConnectCard extends HTMLElement {
 
   _refreshImage(force = false) {
     if (this._live) return;
-    const img = this.shadowRoot.querySelector("#media img");
+    const img = this._mediaEl && this._mediaEl.querySelector("img");
+    if (img && !img.isConnected) return;
     const current = this._currentSource();
     const stateObj = current && this._hass ? this._hass.states[current] : null;
     if (!img || !stateObj || !stateObj.attributes.entity_picture) return;
@@ -752,6 +811,7 @@ class PrusaConnectCard extends HTMLElement {
     const rtspUrl = stream && stream.attributes.rtsp_url;
     return `
       <div class="cam-tab">
+        ${this._camInTab() ? `<div class="cam-slot"></div>` : ""}
         <div class="row"><div class="grow"><b>${esc(name)}</b></div>
           ${ents.camera_mode || ents.camera_light ? `<button class="icon" data-action="more-info" data-id="${esc(ents.camera_mode || ents.camera_light)}" title="All camera settings"><ha-icon icon="mdi:cog-outline"></ha-icon></button>` : ""}
         </div>
@@ -1400,8 +1460,11 @@ const STYLE = `
   .camctl { display: flex; gap: 8px; align-items: center; padding: 8px 16px 0; }
   .media.live { cursor: default; overflow: hidden; }
   .media video { width: 100%; max-height: 420px; object-fit: contain; display: block; min-height: 120px; background: #000; }
-  .live-btn { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.55); color: #fff; border-color: transparent; }
-  .live-btn.on { background: var(--error-color, #db4437); }
+  .media .live-btn { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.6); color: #fff; border-color: transparent; }
+  .media .live-btn.on { background: var(--error-color, #db4437); color: #fff; }
+  .cam-slot { margin: -12px -16px 0; }
+  .cam-slot:empty { display: none; }
+  .media.preview img { max-height: 220px; }
   .live-badge { position: absolute; bottom: 8px; left: 8px; background: var(--error-color, #db4437); color: #fff;
     font-size: .75em; font-weight: 700; padding: 2px 8px; border-radius: 4px; letter-spacing: .05em; }
   .cam-tab { display: flex; flex-direction: column; gap: 10px; }
@@ -1495,6 +1558,18 @@ const EDITOR_SCHEMA = [
       { name: "camera_refresh", selector: { number: { min: 2, max: 300, step: 1, mode: "box", unit_of_measurement: "s" } } },
     ],
   },
+  {
+    name: "camera_position",
+    selector: {
+      select: {
+        mode: "dropdown",
+        options: [
+          { value: "tab", label: "In the Camera tab" },
+          { value: "top", label: "Above the status" },
+        ],
+      },
+    },
+  },
   { name: "camera", selector: { entity: { filter: { domain: "camera", integration: DOMAIN } } } },
   {
     name: "tabs",
@@ -1513,6 +1588,7 @@ const EDITOR_LABELS = {
   name: "Title (optional)",
   show_camera: "Show camera",
   camera_refresh: "Snapshot interval",
+  camera_position: "Camera picture",
   camera: "Camera (optional, default: printer camera)",
   tabs: "Tabs",
   default_tab: "Default tab",
@@ -1520,7 +1596,7 @@ const EDITOR_LABELS = {
 
 class PrusaConnectCardEditor extends HTMLElement {
   setConfig(config) {
-    this._config = { show_camera: true, camera_refresh: 10, tabs: Object.keys(TABS), ...config };
+    this._config = { show_camera: true, camera_refresh: 10, camera_position: "tab", tabs: Object.keys(TABS), ...config };
     this._render();
   }
 

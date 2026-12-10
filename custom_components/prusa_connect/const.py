@@ -69,7 +69,7 @@ PLATFORMS = [
 
 URL_BASE = "/prusa_connect"
 CARD_FILENAME = "prusa-connect-card.js"
-CARD_VERSION = "4.2.0"
+CARD_VERSION = "4.3.0"
 
 # -- Printer states ------------------------------------------------------------
 STATE_PRINTING = "PRINTING"

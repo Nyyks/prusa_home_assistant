@@ -167,6 +167,7 @@ name: Workshop MK4                 # optional title
 camera: camera.workshop_mk4_cam    # optional, default: the printer's first camera
 camera_refresh: 10                 # seconds between snapshots
 show_camera: true
+camera_position: tab               # tab: camera picture + live view in the Camera tab (default), top: above the status
 tabs: [control, queue, files, history, objects, camera]
 default_tab: control
 ```

@@ -17,7 +17,7 @@
  *   default_tab: control
  */
 
-const CARD_VERSION = "4.4.0";
+const CARD_VERSION = "4.4.1";
 const DOMAIN = "prusa_connect";
 
 const TABS = {
@@ -36,12 +36,12 @@ const CAMERA_KEYS = new Set([
   "camera_wifi_signal", "camera_sd_free", "camera_mcu_temperature", "camera_temperature",
   "camera_humidity", "camera_connection", "pan_left", "pan_right", "tilt_up", "tilt_down", "pan_tilt_step",
 ]);
-// Pan & tilt buttons: [translation key, icon, label, overlay position].
+// Pan & tilt buttons of the Camera tab: [translation key, icon, label].
 const PAN_TILT = [
-  ["tilt_up", "mdi:chevron-up", "Up", "up"],
-  ["pan_left", "mdi:chevron-left", "Left", "left"],
-  ["pan_right", "mdi:chevron-right", "Right", "right"],
-  ["tilt_down", "mdi:chevron-down", "Down", "down"],
+  ["pan_left", "mdi:chevron-left", "Left"],
+  ["tilt_up", "mdi:chevron-up", "Up"],
+  ["tilt_down", "mdi:chevron-down", "Down"],
+  ["pan_right", "mdi:chevron-right", "Right"],
 ];
 const SNAPSHOT_INTERVALS = [10, 15, 20, 25, 30, 45, 60, 90];
 const LIVE_TIMEOUT = 25000;
@@ -383,10 +383,7 @@ class PrusaConnectCard extends HTMLElement {
     const stateObj = current ? this._hass.states[current] : null;
     const available = stateObj && stateObj.state !== "unavailable" && stateObj.attributes.entity_picture;
     const liveMode = this._liveMode(current);
-    const ptzEnts = current && current !== this._ents.job_preview ? this._cameraSettings(current) : {};
-    const ptz = PAN_TILT.filter(([key]) => ptzEnts[key]);
-    const ptzOk = ptz.some(([key]) => (this._hass.states[ptzEnts[key]] || {}).state !== "unavailable");
-    const sig = `${sources.join(",")}|${current}|${available ? "1" : "0"}|${liveMode}|${this._live ? this._live.camera : ""}|${ptz.map(([k]) => ptzEnts[k]).join()}|${ptzOk}`;
+    const sig = `${sources.join(",")}|${current}|${available ? "1" : "0"}|${liveMode}|${this._live ? this._live.camera : ""}`;
     if (sig === this._mediaSig) {
       // Preview images only change with the job: follow entity_picture changes.
       if (available && current === this._ents.job_preview) {
@@ -416,12 +413,6 @@ class PrusaConnectCard extends HTMLElement {
         : "";
     if (this._live && this._live.camera !== current) this._stopLive();
     const liveOn = Boolean(this._live);
-    const arrows = ptz
-      .map(
-        ([key, icon, label, pos]) => `<button class="ptz ptz-${pos}" data-action="cam-press" data-entity="${esc(ptzEnts[key])}"
-            title="Move camera ${label.toLowerCase()}" ${ptzOk ? "" : "disabled"}><ha-icon icon="${icon}"></ha-icon></button>`
-      )
-      .join("");
     const rotation = Number((stateObj && stateObj.attributes.rotation) || 0) % 360;
     const liveButton = liveMode
       ? `<button class="chip live-btn ${liveOn ? "on" : ""}" data-action="live" title="${liveOn ? "Stop live view" : "Live view"}">
@@ -430,11 +421,11 @@ class PrusaConnectCard extends HTMLElement {
     media.innerHTML = liveOn
       ? `<div class="media live">
            <video autoplay muted playsinline style="${rotation ? `transform: rotate(${rotation}deg)` : ""}"></video>
-           <span class="live-badge">${this._live.connected ? "LIVE" : "Connecting…"}</span>${chips}${liveButton}${arrows}
+           <span class="live-badge">${this._live.connected ? "LIVE" : "Connecting…"}</span>${chips}${liveButton}
          </div>`
       : available
       ? `<div class="media" data-action="more-info" data-id="${esc(current)}">
-           <img alt="" data-base="" />${chips}${liveButton}${arrows}
+           <img alt="" data-base="" />${chips}${liveButton}
          </div>`
       : `<div class="media empty">
            <ha-icon icon="mdi:camera-off-outline"></ha-icon>
@@ -650,7 +641,9 @@ class PrusaConnectCard extends HTMLElement {
   _refreshImage(force = false) {
     if (this._live) return;
     const img = this._mediaEl && this._mediaEl.querySelector("img");
-    if (img && !img.isConnected) return;
+    // Only skip while the picture is parked outside the card (Camera-tab layout, other tab).
+    // Not ``isConnected``: Home Assistant renders the card before attaching it to the page.
+    if (!this._mediaEl || !this._mediaEl.parentNode) return;
     const current = this._currentSource();
     const stateObj = current && this._hass ? this._hass.states[current] : null;
     if (!img || !stateObj || !stateObj.attributes.entity_picture) return;
@@ -1489,14 +1482,6 @@ const STYLE = `
   .media .live-btn { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.6); color: #fff; border-color: transparent; }
   .media .live-btn.on { background: var(--error-color, #db4437); color: #fff; }
   .cam-slot { margin: -12px -16px 0; }
-  .media .ptz { position: absolute; width: 36px; height: 36px; border-radius: 50%; padding: 0; display: flex;
-    align-items: center; justify-content: center; background: rgba(0,0,0,.45); color: #fff; border: none; opacity: .75; }
-  .media .ptz:hover { opacity: 1; background: rgba(0,0,0,.7); }
-  .media .ptz ha-icon { --mdc-icon-size: 24px; }
-  .ptz-up { top: 8px; left: 50%; transform: translateX(-50%); }
-  .ptz-down { bottom: 8px; left: 50%; transform: translateX(-50%); }
-  .ptz-left { left: 8px; top: 50%; transform: translateY(-50%); }
-  .ptz-right { right: 8px; top: 50%; transform: translateY(-50%); }
   .cam-slot:empty { display: none; }
   .media.preview img { max-height: 220px; }
   .live-badge { position: absolute; bottom: 8px; left: 8px; background: var(--error-color, #db4437); color: #fff;

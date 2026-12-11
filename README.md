@@ -177,8 +177,7 @@ What the card shows:
 - **Header:** status, model, material, online state. A banner shows printer dialogs with their buttons, another one
   a new firmware (with *Install* and the transfer progress).
 - **Camera / preview:** snapshots refresh automatically; switch between cameras and the print preview. Tap to open the
-  camera. *Live* plays the camera in real time. Arrows on the picture pan and tilt a movable camera. Below a Prusa
-  camera: Auto / Day / Night mode and light.
+  camera. *Live* plays the camera in real time. Below a Prusa camera: Auto / Day / Night mode and light.
 - **Camera tab:** all settings of the camera on screen – mode, light, timelapse, quality, stream (with the RTSP URL),
   rotation, pan & tilt with step size, snapshot / timelapse interval, volume, take snapshot, restart, Wi-Fi / SD /
   temperature – and the reason
